@@ -13,9 +13,9 @@ let mf: Miniflare;
 let baseURL: string;
 
 beforeAll(async () => {
-  const build = Bun.spawnSync(["./node_modules/.bin/cf", "build"], { cwd: workerDir });
+  const build = Bun.spawnSync(["./node_modules/.bin/vite", "build"], { cwd: workerDir });
   if (build.exitCode !== 0) {
-    throw new Error(`cf build failed:\n${build.stderr.toString()}`);
+    throw new Error(`vite build failed:\n${build.stderr.toString()}`);
   }
 
   const bundle = readFileSync(bundlePath, "utf8");

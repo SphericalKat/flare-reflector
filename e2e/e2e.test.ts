@@ -173,9 +173,9 @@ beforeAll(async () => {
     throw new Error(`go build failed:\n${goBuild.stderr.toString()}`);
   }
 
-  const cfBuild = Bun.spawnSync(["./node_modules/.bin/cf", "build"], { cwd: workerDir });
-  if (cfBuild.exitCode !== 0) {
-    throw new Error(`cf build failed:\n${cfBuild.stderr.toString()}`);
+  const workerBuild = Bun.spawnSync(["./node_modules/.bin/vite", "build"], { cwd: workerDir });
+  if (workerBuild.exitCode !== 0) {
+    throw new Error(`vite build failed:\n${workerBuild.stderr.toString()}`);
   }
 
   const bundle = readFileSync(bundlePath, "utf8");

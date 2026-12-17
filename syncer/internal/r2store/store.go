@@ -18,7 +18,7 @@ import (
 
 const (
 	multipartThresholdBytes = 50 * 1024 * 1024 // 50 MiB
-	multipartPartSizeBytes  = 32 * 1024 * 1024 // 32 MiB
+	multipartPartSizeBytes  = 8 * 1024 * 1024  // 8 MiB (keeps peak memory bounded in containers)
 	maxDeleteBatchSize      = 1000
 )
 
@@ -73,7 +73,7 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 
 	uploader := manager.NewUploader(client, func(u *manager.Uploader) {
 		u.PartSize = multipartPartSizeBytes
-		u.Concurrency = 4
+		u.Concurrency = 2
 	})
 
 	return &Store{

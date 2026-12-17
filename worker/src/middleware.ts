@@ -4,6 +4,38 @@ import layout from "../../contract/r2-layout.json";
 export type AppEnv = { Bindings: Env };
 export type AppContext = Context<AppEnv>;
 
+export const recordTraffic: MiddlewareHandler<AppEnv> = async (c, next) => {
+  await next();
+
+  // Analytics Engine is optional so unit tests and local Miniflare runs work without it.
+  if (!c.env.TRAFFIC) return;
+
+  const cf = c.req.raw.cf as IncomingRequestCfProperties | undefined;
+  const country = typeof cf?.country === "string" ? cf.country : "XX";
+  const colo = typeof cf?.colo === "string" ? cf.colo : "UNK";
+  const asn = typeof cf?.asn === "number" ? cf.asn : 0;
+  const asOrg = typeof cf?.asOrganization === "string" ? cf.asOrganization.slice(0, 128) : "";
+
+  // HEAD responses report the full file's Content-Length even though zero body bytes are sent.
+  const bytesServed =
+    c.req.method === "HEAD" ? 0 : Number(c.res.headers.get("Content-Length") ?? "0") || 0;
+
+  // Group requests by top-level mirror section (e.g. "core", "extra", "iso", "pool").
+  const pathParts = c.req.path.split("/").filter(Boolean);
+  const section = pathParts[1] ?? pathParts[0] ?? "root";
+  const userAgent = (c.req.header("User-Agent") ?? "").slice(0, 128);
+
+  // Workers Analytics Engine stores positional columns:
+  //   blob1=country, blob2=colo, blob3=asOrg, blob4=method, blob5=section, blob6=path, blob7=userAgent
+  //   double1=status, double2=bytesServed, double3=asn
+  //   index1=country
+  c.env.TRAFFIC.writeDataPoint({
+    blobs: [country, colo, asOrg, c.req.method, section, c.req.path, userAgent],
+    doubles: [c.res.status, bytesServed, asn],
+    indexes: [country],
+  });
+};
+
 export const validateMirrorRequest: MiddlewareHandler<AppEnv> = async (c, next) => {
   if (c.req.method !== "GET" && c.req.method !== "HEAD") {
     c.header("Allow", "GET, HEAD");

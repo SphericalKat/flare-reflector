@@ -83,7 +83,7 @@ func (l *localSource) Scan(ctx context.Context) ([]mirror.SourceEntry, error) {
 		if rel == "." {
 			return nil
 		}
-		if d.IsDir() && (rel == "other" || rel == "sources") {
+		if d.IsDir() && (rel == "other" || rel == "sources" || rel == "archive" || rel == "pool/packages-debug" || (!strings.Contains(rel, "/") && strings.HasSuffix(rel, "-debug"))) {
 			return filepath.SkipDir
 		}
 
@@ -182,6 +182,9 @@ func (r *rsyncSource) Scan(ctx context.Context) ([]mirror.SourceEntry, error) {
 		"--exclude=*.links.tar.gz*",
 		"--exclude=/other",
 		"--exclude=/sources",
+		"--exclude=/archive",
+		"--exclude=/pool/packages-debug",
+		"--exclude=/*-debug",
 		"--exclude=.~tmp~",
 		sourceURL,
 	}

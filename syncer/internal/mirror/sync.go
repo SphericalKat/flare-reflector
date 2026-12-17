@@ -590,10 +590,11 @@ func putBytes(ctx context.Context, store Store, key string, data []byte, content
 // --- Pure helpers ---
 
 func isExcludedPath(rel string) bool {
-	if rel == "other" || strings.HasPrefix(rel, "other/") {
+	top, _, _ := strings.Cut(rel, "/")
+	if top == "other" || top == "sources" || top == "archive" || strings.HasSuffix(top, "-debug") {
 		return true
 	}
-	if rel == "sources" || strings.HasPrefix(rel, "sources/") {
+	if rel == "pool/packages-debug" || strings.HasPrefix(rel, "pool/packages-debug/") {
 		return true
 	}
 	if strings.Contains(path.Base(rel), ".links.tar.gz") {
