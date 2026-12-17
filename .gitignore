@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Cloudflare / build outputs
+.cloudflare/
+worker/dist/
+worker/cloudflare-env.d.ts
+
+# Go build outputs
+bin/
+/flare-reflector
+/syncer/flare-reflector
+*.exe
+*.test
+*.out
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# OS / editor
+.DS_Store
+.agents/
+.claude/

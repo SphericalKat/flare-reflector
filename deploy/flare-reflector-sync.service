@@ -1,0 +1,11 @@
+[Unit]
+Description=Sync Arch Linux mirror to Cloudflare R2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/flare-reflector.env
+ExecStart=/usr/local/bin/flare-reflector sync --concurrency=16
+Nice=10
+IOSchedulingClass=idle

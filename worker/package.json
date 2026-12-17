@@ -1,0 +1,19 @@
+{
+  "name": "flare-reflector-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "deploy": "cf deploy",
+    "deploy:prod": "cf deploy --mode production",
+    "types": "cf workers types",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.0",
+    "cf": "^1.0.0-rc.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.4"
+  }
+}

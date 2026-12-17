@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "mirrorPrefix": "archlinux/",
+  "metaPrefix": "_meta/",
+  "manifestKey": "_meta/manifest.json",
+  "symlinksKey": "_meta/symlinks.json",
+  "dirMetaPrefix": "_meta/dirs/",
+  "dirMetaRootName": "root",
+  "symlinkRules": [
+    {
+      "id": "repo-pkg",
+      "pathRegex": "^[^/]+/os/x86_64/([^/]+\\.pkg\\.tar\\.[^/]+)$",
+      "equalCaptures": [],
+      "targetTemplate": "pool/packages/$1"
+    },
+    {
+      "id": "repo-db",
+      "pathRegex": "^([^/]+)/os/x86_64/([^/]+)\\.(db|files)$",
+      "equalCaptures": [[1, 2]],
+      "targetTemplate": "$1/os/x86_64/$2.$3.tar.gz"
+    }
+  ]
+}

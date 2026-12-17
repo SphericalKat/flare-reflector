@@ -1,0 +1,46 @@
+name: Sync Arch Linux Mirror to R2
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force full scan even if lastupdate is unchanged"
+        type: boolean
+        default: false
+
+concurrency:
+  group: arch-mirror-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: syncer/go.mod
+          cache-dependency-path: syncer/go.sum
+
+      - name: Install rsync
+        run: sudo apt-get update && sudo apt-get install -y rsync
+
+      - name: Run diskless sync
+        working-directory: syncer
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET || 'flare-reflector' }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          UPSTREAM_RSYNC_URL: ${{ vars.UPSTREAM_RSYNC_URL || 'rsync://ossmirror.mycloud.services/linux/archlinux/' }}
+          UPSTREAM_HTTP_URL: ${{ vars.UPSTREAM_HTTP_URL || 'https://ossmirror.mycloud.services/linux/archlinux/' }}
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          go run ./cmd/flare-reflector sync --concurrency=16 $FORCE_FLAG

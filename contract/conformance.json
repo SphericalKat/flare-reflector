@@ -1,0 +1,53 @@
+{
+  "symlinkPatternCases": [
+    {
+      "relPath": "core/os/x86_64/acl-2.4.0-1-x86_64.pkg.tar.zst",
+      "expectedRel": "pool/packages/acl-2.4.0-1-x86_64.pkg.tar.zst",
+      "matched": true
+    },
+    {
+      "relPath": "extra/os/x86_64/linux-6.12.1-1-x86_64.pkg.tar.zst.sig",
+      "expectedRel": "pool/packages/linux-6.12.1-1-x86_64.pkg.tar.zst.sig",
+      "matched": true
+    },
+    {
+      "relPath": "core/os/x86_64/core.db",
+      "expectedRel": "core/os/x86_64/core.db.tar.gz",
+      "matched": true
+    },
+    {
+      "relPath": "multilib-testing/os/x86_64/multilib-testing.files",
+      "expectedRel": "multilib-testing/os/x86_64/multilib-testing.files.tar.gz",
+      "matched": true
+    },
+    {
+      "relPath": "core/os/x86_64/extra.db",
+      "expectedRel": "",
+      "matched": false
+    },
+    {
+      "relPath": "iso/latest",
+      "expectedRel": "",
+      "matched": false
+    },
+    {
+      "relPath": "iso/2026.12.01/archlinux-x86_64.iso",
+      "expectedRel": "",
+      "matched": false
+    }
+  ],
+  "dirMetaKeyCases": [
+    {
+      "resolvedPrefix": "",
+      "expectedKey": "_meta/dirs/root.json"
+    },
+    {
+      "resolvedPrefix": "archlinux/",
+      "expectedKey": "_meta/dirs/archlinux.json"
+    },
+    {
+      "resolvedPrefix": "archlinux/core/os/x86_64/",
+      "expectedKey": "_meta/dirs/archlinux/core/os/x86_64.json"
+    }
+  ]
+}

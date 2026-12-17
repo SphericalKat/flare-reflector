@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly Arch Linux mirror sync to Cloudflare R2
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=900
+Persistent=true
+
+[Install]
+WantedBy=timers.target
