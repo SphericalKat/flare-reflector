@@ -4,10 +4,10 @@
 
 ## Cloudflare Tooling
 - Use the `cf` CLI (`cloudflare.config.ts` + `@cloudflare/vite-plugin`), `cf workers types`, `cf build`, and `cf deploy`.
-- Keep the production custom domain (`mirror.bom.kat.cx`) gated behind `mode === "production"` in `worker/cloudflare.config.ts` so default `cf deploy` targets a preview URL.
+- Keep the production custom domain (`mirror.bom.kat.cx`) gated behind `mode === "production"` in `worker/cloudflare.config.ts`, and deploy previews with `cf deploy --mode preview` (since `cf deploy` defaults `mode` to `"production"`).
 
 ## Architecture & Seams
-- **Deep modules**: hide orchestration, parsing, and policy behind small interfaces (`mirror.Sync`, `mirror.Reconcile`, `mirror.Verify` in Go; `serveObject`, `serveDirectory`, and `symlinks` in `worker/src/`). Keep CLI (`syncer/cmd/flare-reflector/main.go`) and Worker (`worker/src/index.ts`) entrypoints thin.
+- **Deep modules**: hide orchestration, parsing, and policy behind small interfaces (`mirror.Sync`, `mirror.Reconcile`, `mirror.Verify` in Go; Hono route table in `worker/src/index.ts`, guard in `middleware.ts`, handlers in `objects.ts` / `autoindex.ts`, and symlink resolution in `symlinks.ts`). Leave AI bot blocking to Cloudflare Dashboard rather than Worker code.
 - **Inward dependencies**: `syncer/internal/mirror` owns its ports (`Store`, `Source`, `HTTPDoer`, `ObjectInfo`). Adapters (`internal/r2store`, `internal/source`) depend on `mirror`.
 - **Direct Cloudflare runtime in Worker**: use `env.MIRROR_BUCKET` (`R2Bucket`), `caches.default`, and `ctx.waitUntil` directly in `worker/src/`, and test against real `Miniflare` (`worker/src/index.test.ts`, `e2e/e2e.test.ts`) instead of hand-rolling R2/Cache wrapper interfaces.
 - **Interface-level tests**: test Go syncer seams with in-memory adapters (`mirror_test.go`, `source_test.go`), and test the Worker + cross-tier flow against Miniflare.

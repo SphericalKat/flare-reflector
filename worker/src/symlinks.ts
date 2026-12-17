@@ -1,113 +1,132 @@
+// R2 has no native symlinks, so this module maps an Arch mirror URL to its real R2 object path:
+//   1. Explicit symlinks in _meta/symlinks.json (iso/latest, versionless ISOs, non-standard links)
+//   2. Standard Arch rules in contract/r2-layout.json (packages -> pool/packages/, *.db -> *.db.tar.gz)
+//   3. Otherwise the path itself (regular files like lastsync, lastupdate, *.db.tar.gz)
+
 import layout from "../../contract/r2-layout.json";
 import type { AppContext } from "./middleware.ts";
 
-const META_CACHE_TTL = 60;
+const METADATA_CACHE_SECONDS = 60;
 
-export interface DirEntry {
+export interface DirectoryEntry {
   name: string;
   isDir: boolean;
   size: number;
   mtime: string;
 }
 
-interface SymlinkManifest {
+interface SymlinkMap {
   dirs: Record<string, string>;
   files: Record<string, string>;
 }
 
-const SYMLINK_RULES = layout.symlinkRules.map((rule) => ({
+const PATTERN_RULES = layout.symlinkRules.map((rule) => ({
   ...rule,
   regex: new RegExp(rule.pathRegex),
 }));
 
-// Resolves candidate R2 keys for a requested path: pattern rule first (no R2 read),
-// then _meta/symlinks.json as fallback for non-standard symlinks.
-export async function resolveKeys(c: AppContext, rawKey: string): Promise<string[]> {
-  const candidates: string[] = [];
+/** Maps a requested Arch mirror path (e.g. "archlinux/core/os/x86_64/core.db") to its real R2 object path. */
+export async function resolveBucketPath(c: AppContext, requestedPath: string): Promise<string> {
+  // 1. Check explicit symlinks recorded by the syncer in _meta/symlinks.json.
+  const symlinkMap = await loadSymlinkMap(c);
+  const afterFolderSymlink = rewriteFolderSymlink(requestedPath, symlinkMap.dirs);
+  if (afterFolderSymlink in symlinkMap.files) {
+    return symlinkMap.files[afterFolderSymlink]!;
+  }
+  if (afterFolderSymlink !== requestedPath) {
+    return afterFolderSymlink;
+  }
 
-  if (rawKey.startsWith(layout.mirrorPrefix)) {
-    const relPath = rawKey.slice(layout.mirrorPrefix.length);
-    for (const rule of SYMLINK_RULES) {
-      const match = rule.regex.exec(relPath);
+  // 2. Apply standard Arch symlink rules (packages -> pool/packages/, repo.db -> repo.db.tar.gz).
+  if (requestedPath.startsWith(layout.mirrorPrefix)) {
+    const pathInsideMirror = requestedPath.slice(layout.mirrorPrefix.length);
+    for (const rule of PATTERN_RULES) {
+      const match = rule.regex.exec(pathInsideMirror);
       if (!match) continue;
-      const capturesMatch = rule.equalCaptures.every(
+
+      // equalCaptures checks that two capture groups matched the same text (e.g. repo == db name)
+      // without regex backreferences, so the same JSON rule runs in both Go RE2 and JS RegExp.
+      const capturesEqual = rule.equalCaptures.every(
         ([a, b]) =>
           a !== undefined && b !== undefined && match[a] !== undefined && match[a] === match[b],
       );
-      if (!capturesMatch) continue;
-      const target = rule.targetTemplate.replace(
+      if (!capturesEqual) continue;
+
+      const expandedTarget = rule.targetTemplate.replace(
         /\$(\d+)/g,
-        (_, i: string) => match[Number(i)] ?? "",
+        (_, groupIndex: string) => match[Number(groupIndex)] ?? "",
       );
-      candidates.push(`${layout.mirrorPrefix}${target}`);
-      break;
+      return `${layout.mirrorPrefix}${expandedTarget}`;
     }
   }
 
-  const manifest = await loadSymlinks(c);
-  const dirResolved = rewriteDirPrefix(rawKey, manifest.dirs);
-  const manifestKey = manifest.files[dirResolved] ?? dirResolved;
-  if (!candidates.includes(manifestKey)) {
-    candidates.push(manifestKey);
-  }
-
-  return candidates;
+  // 3. Regular file stored directly at its requested path.
+  return requestedPath;
 }
 
-// Resolves a directory prefix through _meta/symlinks.json and loads any virtual
-// symlink entries from _meta/dirs/<prefix>.json for autoindex.
-export async function resolveDir(
+/**
+ * Resolves a folder symlink (e.g. "archlinux/iso/latest/" -> "archlinux/iso/2026.12.01/")
+ * and loads the symlink entries that belong in that folder from _meta/dirs/<folder>.json.
+ */
+export async function resolveDirectory(
   c: AppContext,
-  rawPrefix: string,
-): Promise<{ prefix: string; virtualEntries: DirEntry[] }> {
-  const manifest = await loadSymlinks(c);
-  const prefix = rewriteDirPrefix(rawPrefix, manifest.dirs);
-  const dirKey = `${layout.dirMetaPrefix}${prefix.replace(/\/$/, "") || layout.dirMetaRootName}.json`;
-  const virtualEntries = (await loadMetaJson<DirEntry[]>(c, dirKey)) ?? [];
-  return { prefix, virtualEntries };
+  requestedFolder: string,
+): Promise<{ r2FolderPrefix: string; symlinkEntries: DirectoryEntry[] }> {
+  const symlinkMap = await loadSymlinkMap(c);
+  const r2FolderPrefix = rewriteFolderSymlink(requestedFolder, symlinkMap.dirs);
+
+  const folderName = r2FolderPrefix.replace(/\/$/, "") || layout.dirMetaRootName;
+  const dirIndexKey = `${layout.dirMetaPrefix}${folderName}.json`;
+  const symlinkEntries = (await readCachedJson<DirectoryEntry[]>(c, dirIndexKey)) ?? [];
+
+  return { r2FolderPrefix, symlinkEntries };
 }
 
-export async function isSymlinkDir(c: AppContext, key: string): Promise<boolean> {
-  const manifest = await loadSymlinks(c);
-  return key in manifest.dirs;
+export async function isSymlinkFolder(c: AppContext, folderPath: string): Promise<boolean> {
+  const symlinkMap = await loadSymlinkMap(c);
+  return folderPath in symlinkMap.dirs;
 }
 
-function rewriteDirPrefix(key: string, dirs: Record<string, string>): string {
-  const trailing = key.endsWith("/");
-  const trimmed = trailing ? key.slice(0, -1) : key;
-  for (const link of Object.keys(dirs).sort((a, b) => b.length - a.length)) {
-    const target = dirs[link];
+function rewriteFolderSymlink(path: string, folderSymlinks: Record<string, string>): string {
+  const endsWithSlash = path.endsWith("/");
+  const withoutSlash = endsWithSlash ? path.slice(0, -1) : path;
+
+  // Match longest prefix first so nested folder symlinks resolve to the most specific target.
+  const sortedLinks = Object.keys(folderSymlinks).sort((a, b) => b.length - a.length);
+  for (const link of sortedLinks) {
+    const target = folderSymlinks[link];
     if (!target) continue;
-    if (trimmed === link) return trailing ? `${target}/` : target;
-    if (key.startsWith(`${link}/`)) return `${target}${key.slice(link.length)}`;
+    if (withoutSlash === link) return endsWithSlash ? `${target}/` : target;
+    if (path.startsWith(`${link}/`)) return `${target}${path.slice(link.length)}`;
   }
-  return key;
+  return path;
 }
 
-async function loadSymlinks(c: AppContext): Promise<SymlinkManifest> {
-  const data = await loadMetaJson<Partial<SymlinkManifest>>(c, layout.symlinksKey);
+async function loadSymlinkMap(c: AppContext): Promise<SymlinkMap> {
+  const data = await readCachedJson<Partial<SymlinkMap>>(c, layout.symlinksKey);
   return { dirs: data?.dirs ?? {}, files: data?.files ?? {} };
 }
 
-async function loadMetaJson<T>(c: AppContext, key: string): Promise<T | null> {
-  const cacheKey = new Request(`https://internal.flare-reflector/${key}`);
+async function readCachedJson<T>(c: AppContext, metadataKey: string): Promise<T | null> {
+  // caches.default requires a valid http(s) Request as a key; this synthetic host is never fetched.
+  const cacheKey = new Request(`https://internal.flare-reflector/${metadataKey}`);
   const cached = await caches.default.match(cacheKey);
   if (cached) return (await cached.json()) as T;
 
-  const obj = await c.env.MIRROR_BUCKET.get(key);
-  if (!obj) return null;
+  const object = await c.env.MIRROR_BUCKET.get(metadataKey);
+  if (!object) return null;
 
-  const text = await obj.text();
+  const jsonText = await object.text();
   c.executionCtx.waitUntil(
     caches.default.put(
       cacheKey,
-      new Response(text, {
+      new Response(jsonText, {
         headers: {
           "Content-Type": "application/json",
-          "Cache-Control": `public, max-age=${META_CACHE_TTL}`,
+          "Cache-Control": `public, max-age=${METADATA_CACHE_SECONDS}`,
         },
       }),
     ),
   );
-  return JSON.parse(text) as T;
+  return JSON.parse(jsonText) as T;
 }

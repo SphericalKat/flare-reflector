@@ -1,7 +1,7 @@
 import { Hono } from "hono";
-import { serveDirectory } from "./autoindex.ts";
-import { mirrorGuard, type AppEnv } from "./middleware.ts";
-import { serveObject } from "./objects.ts";
+import { serveDirectoryListing } from "./autoindex.ts";
+import { validateMirrorRequest, type AppEnv } from "./middleware.ts";
+import { serveMirrorFile } from "./objects.ts";
 
 const app = new Hono<AppEnv>();
 
@@ -17,15 +17,16 @@ app.onError((err, c) => {
   return c.text("Internal Server Error\n", 500);
 });
 
-app.use("*", mirrorGuard);
+app.use("*", validateMirrorRequest);
 
 app.get("/robots.txt", (c) => {
   c.header("Cache-Control", "public, max-age=3600");
   return c.text("User-agent: *\nDisallow: /\n");
 });
 
+// Redirect /archlinux -> /archlinux/ so relative links in the directory listing resolve under /archlinux/.
 app.get("/archlinux", (c) => c.redirect("/archlinux/", 301));
 
-app.get("*", (c) => (c.get("path").endsWith("/") ? serveDirectory(c) : serveObject(c)));
+app.get("*", (c) => (c.req.path.endsWith("/") ? serveDirectoryListing(c) : serveMirrorFile(c)));
 
 export default app;
