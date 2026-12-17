@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: syncer/go.mod
+          cache-dependency-path: syncer/go.sum
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Test Go syncer
+        working-directory: syncer
+        run: |
+          go test -race ./...
+          go vet ./...
+          go build ./...
+
+      - name: Install Worker dependencies
+        working-directory: worker
+        run: bun install --frozen-lockfile
+
+      - name: Build Worker bundle and container
+        working-directory: worker
+        run: ./node_modules/.bin/cf build
+
+      - name: Test and typecheck Worker
+        working-directory: worker
+        run: |
+          bun test
+          bun run typecheck
+
+      - name: Run cross-tier E2E test
+        run: bun test e2e/e2e.test.ts
