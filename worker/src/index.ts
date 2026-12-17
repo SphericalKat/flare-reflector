@@ -1,31 +1,31 @@
-import { serveMirrorRequest } from "./mirror.ts";
-import { r2BucketAdapter } from "./r2-adapter.ts";
+import { Hono } from "hono";
+import { serveDirectory } from "./autoindex.ts";
+import { mirrorGuard, type AppEnv } from "./middleware.ts";
+import { serveObject } from "./objects.ts";
 
-export default {
-  async fetch(
-    request: Request,
-    env: Env,
-    ctx: ExecutionContext,
-  ): Promise<Response> {
-    try {
-      return await serveMirrorRequest(request, {
-        bucket: r2BucketAdapter(env.MIRROR_BUCKET),
-        cache: caches.default,
-        waitUntil: (promise) => ctx.waitUntil(promise),
-      });
-    } catch (err) {
-      console.error(
-        JSON.stringify({
-          level: "error",
-          msg: "unhandled mirror request error",
-          url: request.url,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
-      return new Response("Internal Server Error\n", {
-        status: 500,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-      });
-    }
-  },
-} satisfies ExportedHandler<Env>;
+const app = new Hono<AppEnv>();
+
+app.onError((err, c) => {
+  console.error(
+    JSON.stringify({
+      level: "error",
+      msg: "unhandled mirror request error",
+      url: c.req.url,
+      error: err instanceof Error ? err.message : String(err),
+    }),
+  );
+  return c.text("Internal Server Error\n", 500);
+});
+
+app.use("*", mirrorGuard);
+
+app.get("/robots.txt", (c) => {
+  c.header("Cache-Control", "public, max-age=3600");
+  return c.text("User-agent: *\nDisallow: /\n");
+});
+
+app.get("/archlinux", (c) => c.redirect("/archlinux/", 301));
+
+app.get("*", (c) => (c.get("path").endsWith("/") ? serveDirectory(c) : serveObject(c)));
+
+export default app;

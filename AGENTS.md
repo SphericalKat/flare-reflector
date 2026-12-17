@@ -7,10 +7,10 @@
 - Keep the production custom domain (`mirror.bom.kat.cx`) gated behind `mode === "production"` in `worker/cloudflare.config.ts` so default `cf deploy` targets a preview URL.
 
 ## Architecture & Seams
-- **Deep modules**: hide orchestration, parsing, and policy behind small interfaces (`mirror.Sync`, `mirror.Reconcile`, `mirror.Verify` in Go; `serveMirrorRequest` in TypeScript). Keep CLI (`syncer/cmd/flare-reflector/main.go`) and Worker (`worker/src/index.ts`) entrypoints thin.
+- **Deep modules**: hide orchestration, parsing, and policy behind small interfaces (`mirror.Sync`, `mirror.Reconcile`, `mirror.Verify` in Go; `serveObject`, `serveDirectory`, and `symlinks` in `worker/src/`). Keep CLI (`syncer/cmd/flare-reflector/main.go`) and Worker (`worker/src/index.ts`) entrypoints thin.
 - **Inward dependencies**: `syncer/internal/mirror` owns its ports (`Store`, `Source`, `HTTPDoer`, `ObjectInfo`). Adapters (`internal/r2store`, `internal/source`) depend on `mirror`.
-- **Runtime isolation in Worker**: `worker/src/mirror.ts` uses `MirrorBucket`, `MirrorCache`, and `waitUntil` ports. Bind Cloudflare globals (`env.MIRROR_BUCKET`, `caches.default`, `ctx.waitUntil`) only in `worker/src/index.ts` and `worker/src/r2-adapter.ts`.
-- **Interface-level tests**: test behaviour across module seams using in-memory adapters (`mirror_test.go`, `source_test.go`, `mirror.test.ts`).
+- **Direct Cloudflare runtime in Worker**: use `env.MIRROR_BUCKET` (`R2Bucket`), `caches.default`, and `ctx.waitUntil` directly in `worker/src/`, and test against real `Miniflare` (`worker/src/index.test.ts`, `e2e/e2e.test.ts`) instead of hand-rolling R2/Cache wrapper interfaces.
+- **Interface-level tests**: test Go syncer seams with in-memory adapters (`mirror_test.go`, `source_test.go`), and test the Worker + cross-tier flow against Miniflare.
 
 ## Cross-Tier Contract
 - **When editing R2 keys, `_meta/` schemas, or symlink rewrite rules**: edit `contract/r2-layout.json`, copy the identical JSON to `syncer/internal/mirror/r2-layout.json` (required for standalone `syncer/Dockerfile` `//go:embed` builds), and update `contract/conformance.json`.
@@ -26,3 +26,4 @@
 Before concluding any code change, every check must pass:
 - `worker/`: `bun test && bun run typecheck && cf build`
 - `syncer/`: `go test -race ./... && go vet ./... && go build ./...`
+- repo root: `bun test e2e/e2e.test.ts`

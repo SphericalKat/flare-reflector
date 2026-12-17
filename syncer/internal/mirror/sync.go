@@ -238,7 +238,6 @@ func Verify(ctx context.Context, baseURL string, client HTTPDoer) (VerifyReport,
 	probe("robots.txt", "/robots.txt", "", http.StatusOK, func(_ *http.Response, body []byte) (bool, string) {
 		return strings.Contains(string(body), "Disallow: /"), "Disallow rule present"
 	})
-	probe("AI bot block", prefix+"lastupdate", "GPTBot/1.0", http.StatusForbidden, nil)
 	probe("lastupdate", prefix+"lastupdate", "", http.StatusOK, func(resp *http.Response, body []byte) (bool, string) {
 		ts := strings.TrimSpace(string(body))
 		_, err := strconv.ParseInt(ts, 10, 64)

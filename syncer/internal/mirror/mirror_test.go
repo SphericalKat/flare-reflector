@@ -339,10 +339,6 @@ func TestReconcileRebuildsManifestFromStore(t *testing.T) {
 
 func TestVerifyAgainstTestServer(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.UserAgent(), "GPTBot") {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
 		switch r.URL.Path {
 		case "/robots.txt":
 			_, _ = w.Write([]byte("User-agent: *\nDisallow: /\n"))
