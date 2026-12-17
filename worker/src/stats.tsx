@@ -49,6 +49,9 @@ export async function serveStats(c: AppContext): Promise<Response> {
   }
 
   const where = `timestamp >= now() - ${win.interval}`;
+  // Exclude 304 Not Modified from byte totals (covers rows recorded before middleware zeroed 304 bytes).
+  // Use 0.0 (Float64) to match double2's column type in Analytics SQL.
+  const billedBytes = "if(double1 = 304, 0.0, double2)";
   const sql = c.env.ANALYTICS_SQL;
 
   const [summaryRes, timelineRes, regionsRes, networksRes, sectionsRes, filesRes] =
@@ -56,7 +59,7 @@ export async function serveStats(c: AppContext): Promise<Response> {
       sql.query<SummaryRow>({
         query: `SELECT
           sum(sampleInterval) AS requests,
-          sum(double2 * sampleInterval) AS bytes,
+          sum(${billedBytes} * sampleInterval) AS bytes,
           count(DISTINCT blob1) AS countries,
           count(DISTINCT blob2) AS colos,
           sum(if(double1 >= 400, sampleInterval, 0)) AS errors
@@ -67,7 +70,7 @@ export async function serveStats(c: AppContext): Promise<Response> {
         query: `SELECT
           ${win.bucketFn} AS bucket,
           sum(sampleInterval) AS requests,
-          sum(double2 * sampleInterval) AS bytes
+          sum(${billedBytes} * sampleInterval) AS bytes
         FROM ${DATASET}
         WHERE ${where}
         GROUP BY bucket
@@ -78,7 +81,7 @@ export async function serveStats(c: AppContext): Promise<Response> {
           blob1 AS country,
           blob2 AS colo,
           sum(sampleInterval) AS requests,
-          sum(double2 * sampleInterval) AS bytes
+          sum(${billedBytes} * sampleInterval) AS bytes
         FROM ${DATASET}
         WHERE ${where}
         GROUP BY country, colo
@@ -90,7 +93,7 @@ export async function serveStats(c: AppContext): Promise<Response> {
           blob3 AS isp,
           double3 AS asn,
           sum(sampleInterval) AS requests,
-          sum(double2 * sampleInterval) AS bytes
+          sum(${billedBytes} * sampleInterval) AS bytes
         FROM ${DATASET}
         WHERE ${where}
         GROUP BY isp, asn
@@ -101,18 +104,19 @@ export async function serveStats(c: AppContext): Promise<Response> {
         query: `SELECT
           blob5 AS section,
           sum(sampleInterval) AS requests,
-          sum(double2 * sampleInterval) AS bytes
+          sum(${billedBytes} * sampleInterval) AS bytes
         FROM ${DATASET}
         WHERE ${where}
         GROUP BY section
         ORDER BY bytes DESC, requests DESC
         LIMIT 15`,
       }),
+      // Use unmultiplied count()/sum(double2) per file so ABR burst sampling does not inflate single-file totals.
       sql.query<FileRow>({
         query: `SELECT
           blob6 AS path,
-          sum(sampleInterval) AS requests,
-          sum(double2 * sampleInterval) AS bytes
+          count() AS requests,
+          sum(double2) AS bytes
         FROM ${DATASET}
         WHERE ${where} AND double1 = 200 AND double2 > 0
         GROUP BY path

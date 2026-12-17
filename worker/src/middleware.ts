@@ -16,9 +16,11 @@ export const recordTraffic: MiddlewareHandler<AppEnv> = async (c, next) => {
   const asn = typeof cf?.asn === "number" ? cf.asn : 0;
   const asOrg = typeof cf?.asOrganization === "string" ? cf.asOrganization.slice(0, 128) : "";
 
-  // HEAD responses report the full file's Content-Length even though zero body bytes are sent.
+  // HEAD and 304 Not Modified responses report Content-Length even though zero body bytes are sent.
   const bytesServed =
-    c.req.method === "HEAD" ? 0 : Number(c.res.headers.get("Content-Length") ?? "0") || 0;
+    c.req.method === "HEAD" || c.res.status === 304
+      ? 0
+      : Number(c.res.headers.get("Content-Length") ?? "0") || 0;
 
   // Group requests by top-level mirror section (e.g. "core", "extra", "iso", "pool").
   const pathParts = c.req.path.split("/").filter(Boolean);
