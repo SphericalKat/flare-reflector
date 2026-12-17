@@ -5,7 +5,7 @@
 import layout from "../../contract/r2-layout.json";
 import { isExistingFolder } from "./autoindex.tsx";
 import type { AppContext } from "./middleware.ts";
-import { resolveBucketPath } from "./symlinks.ts";
+import { guessDirectBucketPath, resolveSymlinkPath } from "./symlinks.ts";
 
 // Cloudflare's Cache API caps individual cached objects at 512 MB on Free/Pro plans.
 const MAX_EDGE_CACHE_BYTES = 500 * 1024 * 1024;
@@ -31,16 +31,20 @@ export async function serveMirrorFile(c: AppContext): Promise<Response> {
     }
   }
 
-  // 2. Resolve any Arch mirror symlink to the real R2 object path and fetch it.
-  const r2Path = await resolveBucketPath(c, requestedPath);
+  // 2. Try the direct/standard R2 path first so 99% of requests skip _meta/symlinks.json.
+  //    Fall back to _meta/symlinks.json only on a miss (or for /latest/ symlinks).
+  let r2Path = guessDirectBucketPath(requestedPath);
+  let r2Object = requestedPath.includes("/latest/")
+    ? null
+    : await fetchR2Object(c, r2Path, isHead);
 
-  const r2Object = isHead
-    ? await c.env.MIRROR_BUCKET.head(r2Path)
-    : // R2 parses Range and If-None-Match/If-Modified-Since natively when passed a Headers object.
-      await c.env.MIRROR_BUCKET.get(r2Path, {
-        range: c.req.raw.headers,
-        onlyIf: c.req.raw.headers,
-      });
+  if (!r2Object) {
+    const symlinkTarget = await resolveSymlinkPath(c, requestedPath);
+    if (symlinkTarget !== r2Path) {
+      r2Path = symlinkTarget;
+      r2Object = await fetchR2Object(c, r2Path, isHead);
+    }
+  }
 
   // If no file exists here, check whether it's a folder missing its trailing "/".
   if (!r2Object) {
@@ -95,6 +99,19 @@ export async function serveMirrorFile(c: AppContext): Promise<Response> {
   }
 
   return response;
+}
+
+function fetchR2Object(
+  c: AppContext,
+  r2Path: string,
+  isHead: boolean,
+): Promise<R2Object | R2ObjectBody | null> {
+  if (isHead) return c.env.MIRROR_BUCKET.head(r2Path);
+  // R2 parses Range and If-None-Match/If-Modified-Since natively when passed a Headers object.
+  return c.env.MIRROR_BUCKET.get(r2Path, {
+    range: c.req.raw.headers,
+    onlyIf: c.req.raw.headers,
+  });
 }
 
 // Packages and dated releases are content-immutable once published; latest/, *.db*, *.files*,

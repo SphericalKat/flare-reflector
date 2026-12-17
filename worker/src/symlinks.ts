@@ -15,7 +15,23 @@ interface SymlinkMap {
 
 const MIRROR_ROOT = layout.mirrorPrefix.replace(/\/$/, "");
 
-export async function resolveBucketPath(c: AppContext, path: string): Promise<string> {
+// Purely in-memory rewrite for standard Arch repo symlinks (no R2 lookup).
+// Any other distro path passes through unchanged.
+export function guessDirectBucketPath(path: string): string {
+  // Rewrite standard Arch repo symlinks without storing 32k+ entries in _meta/symlinks.json:
+  //   <root>/<repo>/os/x86_64/<pkg>.pkg.tar.* -> <root>/pool/packages/<pkg>.pkg.tar.*
+  //   <root>/<repo>/os/x86_64/<repo>.(db|files) -> <root>/<repo>/os/x86_64/<repo>.(db|files).tar.gz
+  const parts = path.split("/");
+  if (parts.length === 5 && parts[0] === MIRROR_ROOT && parts[2] === "os" && parts[3] === "x86_64") {
+    const repo = parts[1]!;
+    const file = parts[4]!;
+    if (file.includes(".pkg.tar.")) return `${MIRROR_ROOT}/pool/packages/${file}`;
+    if (file === `${repo}.db` || file === `${repo}.files`) return `${path}.tar.gz`;
+  }
+  return path;
+}
+
+export async function resolveSymlinkPath(c: AppContext, path: string): Promise<string> {
   const symlinks = await getSymlinkMap(c);
 
   // Follow any folder symlink first (e.g. archlinux/iso/latest/foo -> archlinux/iso/2026.12.01/foo).
@@ -26,18 +42,7 @@ export async function resolveBucketPath(c: AppContext, path: string): Promise<st
     return symlinks.files[resolved];
   }
 
-  // Rewrite standard Arch repo symlinks without storing 32k+ entries in _meta/symlinks.json:
-  //   <root>/<repo>/os/x86_64/<pkg>.pkg.tar.* -> <root>/pool/packages/<pkg>.pkg.tar.*
-  //   <root>/<repo>/os/x86_64/<repo>.(db|files) -> <root>/<repo>/os/x86_64/<repo>.(db|files).tar.gz
-  const parts = resolved.split("/");
-  if (parts.length === 5 && parts[0] === MIRROR_ROOT && parts[2] === "os" && parts[3] === "x86_64") {
-    const repo = parts[1]!;
-    const file = parts[4]!;
-    if (file.includes(".pkg.tar.")) return `${MIRROR_ROOT}/pool/packages/${file}`;
-    if (file === `${repo}.db` || file === `${repo}.files`) return `${resolved}.tar.gz`;
-  }
-
-  return resolved;
+  return guessDirectBucketPath(resolved);
 }
 
 export async function resolveDirectory(
@@ -91,7 +96,7 @@ async function readCachedJson<T>(c: AppContext, key: string): Promise<T | null> 
       new Response(text, {
         headers: {
           "Content-Type": "application/json",
-          "Cache-Control": "public, max-age=60",
+          "Cache-Control": "public, max-age=300",
         },
       }),
     ),
