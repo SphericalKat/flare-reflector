@@ -1,7 +1,10 @@
 import { Hono } from "hono";
-import { serveDirectoryListing } from "./autoindex.ts";
+import layout from "../../contract/r2-layout.json";
+import { serveDirectoryListing } from "./autoindex.tsx";
 import { validateMirrorRequest, type AppEnv } from "./middleware.ts";
 import { serveMirrorFile } from "./objects.ts";
+
+const MIRROR_ROOT = `/${layout.mirrorPrefix.replace(/\/$/, "")}`;
 
 const app = new Hono<AppEnv>();
 
@@ -24,8 +27,8 @@ app.get("/robots.txt", (c) => {
   return c.text("User-agent: *\nDisallow: /\n");
 });
 
-// Redirect /archlinux -> /archlinux/ so relative links in the directory listing resolve under /archlinux/.
-app.get("/archlinux", (c) => c.redirect("/archlinux/", 301));
+// Redirect /<mirror> -> /<mirror>/ so relative links in the directory listing resolve under /<mirror>/.
+app.get(MIRROR_ROOT, (c) => c.redirect(`${MIRROR_ROOT}/`, 301));
 
 app.get("*", (c) => (c.req.path.endsWith("/") ? serveDirectoryListing(c) : serveMirrorFile(c)));
 

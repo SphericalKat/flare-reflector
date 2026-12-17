@@ -6,8 +6,6 @@ import layout from "../../contract/r2-layout.json";
 import type { AppContext } from "./middleware.ts";
 import { isSymlinkFolder, resolveDirectory, type DirectoryEntry } from "./symlinks.ts";
 
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
 export async function serveDirectoryListing(c: AppContext): Promise<Response> {
   const requestedFolder = c.req.path.slice(1);
   const { r2FolderPrefix, symlinkEntries } = await resolveDirectory(c, requestedFolder);
@@ -35,10 +33,8 @@ export async function serveDirectoryListing(c: AppContext): Promise<Response> {
     for (const file of page.objects) {
       const name = file.key.slice(r2FolderPrefix.length);
       if (!name || name.includes("/")) continue;
-      const uploaded = file.uploaded;
-      const mtime =
-        `${String(uploaded.getUTCDate()).padStart(2, "0")}-${MONTHS[uploaded.getUTCMonth()] ?? "Jan"}-${uploaded.getUTCFullYear()} ` +
-        `${String(uploaded.getUTCHours()).padStart(2, "0")}:${String(uploaded.getUTCMinutes()).padStart(2, "0")}`;
+      // "Thu, 17 Dec 2026 03:15:00 GMT" -> "17 Dec 2026 03:15"
+      const mtime = file.uploaded.toUTCString().slice(5, 22);
       entriesByName.set(name, { name, isDir: false, size: file.size, mtime });
     }
 
@@ -58,30 +54,13 @@ export async function serveDirectoryListing(c: AppContext): Promise<Response> {
     return c.text("404 Not Found\n", 404);
   }
 
-  // 3. Render nginx-style HTML index (folders first, then files alphabetically).
-  const sortedEntries = Array.from(entriesByName.values()).sort((a, b) =>
+  // 3. Sort folders first, then files alphabetically, and render via hono/jsx.
+  const entries = Array.from(entriesByName.values()).sort((a, b) =>
     a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name),
   );
 
-  const requestPath = c.req.path;
-  const escapeHtml = (s: string) =>
-    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-
-  const lines = sortedEntries.map((entry) => {
-    const padding = " ".repeat(Math.max(1, 52 - entry.name.length));
-    const sizeText = entry.isDir ? "-" : String(entry.size);
-    return `<a href="${encodeURI(entry.name)}">${escapeHtml(entry.name)}</a>${padding}${entry.mtime.padEnd(20, " ")}${sizeText.padStart(16, " ")}`;
-  });
-
-  const parentLink = requestPath === "/" ? "" : '<a href="../">../</a>\n';
-  const html =
-    `<!DOCTYPE html>\n<html>\n` +
-    `<head><meta charset="utf-8"><title>Index of ${escapeHtml(requestPath)}</title></head>\n` +
-    `<body>\n<h1>Index of ${escapeHtml(requestPath)}</h1><hr><pre>\n` +
-    `${parentLink}${lines.join("\n")}\n</pre><hr></body>\n</html>\n`;
-
   c.header("Cache-Control", "no-store");
-  return c.html(html);
+  return c.html(<DirectoryListing path={c.req.path} entries={entries} />);
 }
 
 /** Reports whether a path without a trailing "/" actually refers to a folder (so we can 301 redirect). */
@@ -95,4 +74,41 @@ export async function isExistingFolder(
   }
   const page = await c.env.MIRROR_BUCKET.list({ prefix: `${resolvedPath}/`, limit: 1 });
   return page.objects.length > 0 || page.delimitedPrefixes.length > 0;
+}
+
+function DirectoryListing({ path, entries }: { path: string; entries: DirectoryEntry[] }) {
+  return (
+    <html>
+      <head>
+        <meta charset="utf-8" />
+        <title>Index of {path}</title>
+      </head>
+      <body>
+        <h1>Index of {path}</h1>
+        <hr />
+        <pre>
+          {path !== "/" && (
+            <>
+              <a href="../">../</a>
+              {"\n"}
+            </>
+          )}
+          {entries.map((entry) => {
+            const padding = " ".repeat(Math.max(1, 52 - entry.name.length));
+            const sizeText = entry.isDir ? "-" : String(entry.size);
+            return (
+              <>
+                <a href={encodeURI(entry.name)}>{entry.name}</a>
+                {padding}
+                {entry.mtime.padEnd(20, " ")}
+                {sizeText.padStart(16, " ")}
+                {"\n"}
+              </>
+            );
+          })}
+        </pre>
+        <hr />
+      </body>
+    </html>
+  );
 }

@@ -2,12 +2,14 @@
 // Handles local edge caching for immutable files, symlink resolution, HEAD requests,
 // conditional 304 responses, and HTTP Range (206) for pacman download resume.
 
-import { isExistingFolder } from "./autoindex.ts";
+import layout from "../../contract/r2-layout.json";
+import { isExistingFolder } from "./autoindex.tsx";
 import type { AppContext } from "./middleware.ts";
 import { resolveBucketPath } from "./symlinks.ts";
 
 // Cloudflare's Cache API caps individual cached objects at 512 MB on Free/Pro plans.
 const MAX_EDGE_CACHE_BYTES = 500 * 1024 * 1024;
+const DATED_RELEASE_PREFIXES = ["iso/20", "images/v", "wsl/20"].map((p) => `${layout.mirrorPrefix}${p}`);
 
 export async function serveMirrorFile(c: AppContext): Promise<Response> {
   const requestedPath = c.req.path.slice(1);
@@ -69,16 +71,17 @@ export async function serveMirrorFile(c: AppContext): Promise<Response> {
   // 4. If the client sent an HTTP Range header (e.g. pacman resuming a download), return 206.
   let status = 200;
   if (hasRange && r2Object.range) {
-    const rangeStart =
-      "suffix" in r2Object.range && r2Object.range.suffix !== undefined
-        ? Math.max(0, r2Object.size - r2Object.range.suffix)
-        : ("offset" in r2Object.range ? (r2Object.range.offset ?? 0) : 0);
-    const rangeLength =
-      "length" in r2Object.range && r2Object.range.length !== undefined
-        ? r2Object.range.length
-        : r2Object.size - rangeStart;
-    const rangeEnd = rangeStart + rangeLength - 1;
+    let rangeStart = 0;
+    let rangeLength = r2Object.size;
+    if ("suffix" in r2Object.range && r2Object.range.suffix !== undefined) {
+      rangeLength = Math.min(r2Object.range.suffix, r2Object.size);
+      rangeStart = r2Object.size - rangeLength;
+    } else if ("offset" in r2Object.range && r2Object.range.offset !== undefined) {
+      rangeStart = r2Object.range.offset;
+      rangeLength = r2Object.range.length ?? r2Object.size - rangeStart;
+    }
 
+    const rangeEnd = rangeStart + rangeLength - 1;
     headers.set("Content-Range", `bytes ${rangeStart}-${rangeEnd}/${r2Object.size}`);
     headers.set("Content-Length", String(rangeLength));
     status = 206;
@@ -98,8 +101,6 @@ export async function serveMirrorFile(c: AppContext): Promise<Response> {
 // lastsync, and lastupdate change in place and must be served with Cache-Control: no-store.
 function isImmutableArtifact(bucketPath: string): boolean {
   if (bucketPath.includes("/latest/")) return false;
-  return (
-    bucketPath.includes(".pkg.tar.") ||
-    /^archlinux\/(iso\/20|images\/v|wsl\/20)/.test(bucketPath)
-  );
+  if (bucketPath.includes(".pkg.tar.")) return true;
+  return DATED_RELEASE_PREFIXES.some((prefix) => bucketPath.startsWith(prefix));
 }

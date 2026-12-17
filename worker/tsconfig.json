@@ -11,8 +11,10 @@
     "noEmit": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    "verbatimModuleSyntax": true
+    "verbatimModuleSyntax": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "hono/jsx"
   },
-  "include": ["src/**/*.ts", "cloudflare.config.ts", ".cloudflare/types/index.d.ts"],
+  "include": ["src/**/*.ts", "src/**/*.tsx", "cloudflare.config.ts", ".cloudflare/types/index.d.ts"],
   "exclude": ["src/**/*.test.ts"]
 }
