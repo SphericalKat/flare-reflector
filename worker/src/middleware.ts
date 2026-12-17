@@ -4,6 +4,11 @@ import layout from "../../contract/r2-layout.json";
 export type AppEnv = { Bindings: Env };
 export type AppContext = Context<AppEnv>;
 
+// Keep the mirror fast for India and nearby South/Southeast Asian neighbors; add a small delay
+// for other regions so global `reflector --sort rate` users naturally prefer their own local mirrors.
+const FAST_COUNTRIES = new Set(["IN", "NP", "BD", "LK", "BT", "MV", "PK", "SG"]);
+const OUT_OF_REGION_DELAY_MS = 500;
+
 export const recordTraffic: MiddlewareHandler<AppEnv> = async (c, next) => {
   await next();
 
@@ -59,6 +64,13 @@ export const validateMirrorRequest: MiddlewareHandler<AppEnv> = async (c, next) 
   const r2Path = decoded.slice(1);
   if (r2Path === "_meta" || r2Path.startsWith(layout.metaPrefix)) {
     return c.text("404 Not Found\n", 404);
+  }
+
+  const cf = c.req.raw.cf as IncomingRequestCfProperties | undefined;
+  const country = typeof cf?.country === "string" ? cf.country : "";
+  if (country && !FAST_COUNTRIES.has(country)) {
+    // Wall-clock sleep does not consume billable Workers CPU time.
+    await new Promise((resolve) => setTimeout(resolve, OUT_OF_REGION_DELAY_MS));
   }
 
   return next();

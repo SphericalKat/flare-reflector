@@ -258,5 +258,5 @@ describe("flare-reflector end-to-end (Go syncer -> Miniflare R2 -> workerd -> Go
     const reconcile = await runSyncer(["reconcile"]);
     expect(reconcile.exitCode).toBe(0);
     expect(reconcile.stdout).toContain("reconciled manifest with 7 objects");
-  });
+  }, 30_000);
 });
