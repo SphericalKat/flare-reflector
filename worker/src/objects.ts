@@ -1,16 +1,35 @@
 // Serves individual files (packages, repo databases, ISOs, lastsync, lastupdate) from R2.
-// Handles symlink resolution, HEAD requests, conditional 304 responses, and HTTP Range (206)
-// for pacman download resume.
+// Handles local edge caching for immutable files, symlink resolution, HEAD requests,
+// conditional 304 responses, and HTTP Range (206) for pacman download resume.
 
 import { isExistingFolder } from "./autoindex.ts";
 import type { AppContext } from "./middleware.ts";
 import { resolveBucketPath } from "./symlinks.ts";
 
+// Cloudflare's Cache API caps individual cached objects at 512 MB on Free/Pro plans.
+const MAX_EDGE_CACHE_BYTES = 500 * 1024 * 1024;
+
 export async function serveMirrorFile(c: AppContext): Promise<Response> {
   const requestedPath = c.req.path.slice(1);
   const isHead = c.req.method === "HEAD";
+  const hasRange = c.req.raw.headers.has("Range");
+  const immutable = isImmutableArtifact(requestedPath);
 
-  // 1. Resolve any Arch mirror symlink to the real R2 object path and fetch it.
+  // 1. Serve immutable full-file GETs from the local Cloudflare POP cache when available.
+  const cacheKey = new Request(c.req.url, { method: "GET" });
+  if (immutable && !isHead && !hasRange) {
+    const cached = await caches.default.match(cacheKey);
+    if (cached) {
+      // Because cacheKey strips request headers, check If-None-Match against the cached ETag manually.
+      const ifNoneMatch = c.req.header("If-None-Match");
+      if (ifNoneMatch && cached.headers.get("ETag") === ifNoneMatch) {
+        return new Response(null, { status: 304, headers: cached.headers });
+      }
+      return cached;
+    }
+  }
+
+  // 2. Resolve any Arch mirror symlink to the real R2 object path and fetch it.
   const r2Path = await resolveBucketPath(c, requestedPath);
 
   const r2Object = isHead
@@ -29,6 +48,7 @@ export async function serveMirrorFile(c: AppContext): Promise<Response> {
     return c.text("404 Not Found\n", 404);
   }
 
+  // 3. Build response headers.
   const headers = new Headers();
   // Copies HTTP metadata saved on upload (such as Content-Type from the Go syncer) into the response headers.
   r2Object.writeHttpMetadata(headers);
@@ -38,7 +58,7 @@ export async function serveMirrorFile(c: AppContext): Promise<Response> {
   headers.set("Content-Length", String(r2Object.size));
   headers.set(
     "Cache-Control",
-    isImmutableArtifact(requestedPath) ? "public, max-age=31536000, immutable" : "no-store",
+    immutable ? "public, max-age=31536000, immutable" : "no-store",
   );
 
   // R2 omits `body` when `onlyIf` (If-None-Match / If-Modified-Since) matched -> 304 Not Modified.
@@ -46,9 +66,9 @@ export async function serveMirrorFile(c: AppContext): Promise<Response> {
     return new Response(null, { status: isHead ? 200 : 304, headers });
   }
 
-  // 3. If the client sent an HTTP Range header (e.g. pacman resuming a download), return 206.
+  // 4. If the client sent an HTTP Range header (e.g. pacman resuming a download), return 206.
   let status = 200;
-  if (c.req.header("Range") && r2Object.range) {
+  if (hasRange && r2Object.range) {
     const rangeStart =
       "suffix" in r2Object.range && r2Object.range.suffix !== undefined
         ? Math.max(0, r2Object.size - r2Object.range.suffix)
@@ -64,7 +84,14 @@ export async function serveMirrorFile(c: AppContext): Promise<Response> {
     status = 206;
   }
 
-  return new Response((r2Object as R2ObjectBody).body, { status, headers });
+  const response = new Response((r2Object as R2ObjectBody).body, { status, headers });
+
+  // 5. Save full 200 responses for immutable files under 500 MiB into the local POP cache in the background.
+  if (immutable && status === 200 && r2Object.size <= MAX_EDGE_CACHE_BYTES) {
+    c.executionCtx.waitUntil(caches.default.put(cacheKey, response.clone()));
+  }
+
+  return response;
 }
 
 // Packages and dated releases are content-immutable once published; latest/, *.db*, *.files*,
