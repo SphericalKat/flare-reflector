@@ -46,6 +46,12 @@ export async function serveMirrorFile(c: AppContext): Promise<Response> {
     }
   }
 
+  // The contract rewrite only holds for symlinks; a regular file upstream keeps its own key.
+  if (!r2Object && r2Path !== requestedPath) {
+    r2Object = await fetchR2Object(c, requestedPath, isHead);
+    if (r2Object) r2Path = requestedPath;
+  }
+
   // If no file exists here, check whether it's a folder missing its trailing "/".
   if (!r2Object) {
     if (await isExistingFolder(c, requestedPath, r2Path)) {
