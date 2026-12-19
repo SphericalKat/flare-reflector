@@ -32,7 +32,7 @@ During each sync, `flare-reflector` uploads in Arch-safe order so `pacman` never
 2. Upload updated repo databases (`*.db.tar.gz`, `*.files.tar.gz`).
 3. Write `_meta/symlinks.json` and `_meta/dirs/*.json`.
 4. Upload `lastupdate` and write a fresh UTC `lastsync`.
-5. Delete removed objects and save `_meta/manifest.json`.
+5. Delete removed objects and stale `_meta/dirs/*.json` listings, and save `_meta/manifest.json`.
 
 Immutable files (`*.pkg.tar.*` and dated releases under `iso/`, `images/`, and `wsl/` up to 500 MiB) are served with `Cache-Control: public, max-age=31536000, immutable` and cached in the local Cloudflare POP via `caches.default`.
 Mutable files (`lastsync`, `lastupdate`, `*.db*`, `*.files*`, `*/latest/*`, and HTML directory listings) are served with `Cache-Control: no-store`.

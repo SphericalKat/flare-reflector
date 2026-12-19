@@ -99,11 +99,11 @@ func Sync(ctx context.Context, src Source, store Store, opts SyncOptions) (SyncS
 	}
 
 	// Phase 3: Worker metadata (_meta/symlinks.json + _meta/dirs/*.json)
-	metaCount, err := writeWorkerMetadata(ctx, store, tr)
+	metaKeys, err := writeWorkerMetadata(ctx, store, tr)
+	stats.MetaWritten = len(metaKeys)
 	if err != nil {
 		return stats, fmt.Errorf("phase 3 (worker metadata): %w", err)
 	}
-	stats.MetaWritten = metaCount
 
 	// Phase 4: Timestamps (lastupdate, lastsync)
 	n, bytesUploaded, err = uploadEntries(ctx, src, store, plan.timestampUploads, 2, opts.MaxRetries, m, logger)
@@ -119,14 +119,21 @@ func Sync(ctx context.Context, src Source, store Store, opts SyncOptions) (SyncS
 		return stats, fmt.Errorf("phase 4 (write lastsync): %w", err)
 	}
 
-	// Phase 5: Delete removed objects
-	if !opts.SkipDelete && len(plan.deletes) > 0 {
+	// Phase 5: Delete removed objects, and listings of folders that no longer hold symlinks
+	if !opts.SkipDelete {
 		deleteKeys := make([]string, 0, len(plan.deletes))
 		for _, rel := range plan.deletes {
 			deleteKeys = append(deleteKeys, layout.MirrorPrefix+rel)
 		}
-		if err := store.Delete(ctx, deleteKeys); err != nil {
-			return stats, fmt.Errorf("phase 5 (deletes): %w", err)
+		staleMeta, err := staleDirMetaKeys(ctx, store, metaKeys)
+		if err != nil {
+			return stats, fmt.Errorf("phase 5 (list dir metadata): %w", err)
+		}
+		deleteKeys = append(deleteKeys, staleMeta...)
+		if len(deleteKeys) > 0 {
+			if err := store.Delete(ctx, deleteKeys); err != nil {
+				return stats, fmt.Errorf("phase 5 (deletes): %w", err)
+			}
 		}
 		for _, rel := range plan.deletes {
 			delete(m.Files, rel)
@@ -454,18 +461,20 @@ func uploadOne(ctx context.Context, src Source, store Store, ent SourceEntry) er
 
 // --- Worker metadata synthesis ---
 
-func writeWorkerMetadata(ctx context.Context, store Store, tr *tree) (int, error) {
+// writeWorkerMetadata returns the keys it wrote, including those written before an error.
+func writeWorkerMetadata(ctx context.Context, store Store, tr *tree) (map[string]bool, error) {
 	symlinks, dirListings := buildWorkerMetadata(tr)
+	written := make(map[string]bool, len(dirListings)+1)
 
 	symBytes, err := json.Marshal(symlinks)
 	if err != nil {
-		return 0, fmt.Errorf("marshal symlinks.json: %w", err)
+		return written, fmt.Errorf("marshal symlinks.json: %w", err)
 	}
 	if err := putBytes(ctx, store, layout.SymlinksKey, symBytes, "application/json"); err != nil {
-		return 0, err
+		return written, err
 	}
+	written[layout.SymlinksKey] = true
 
-	written := 1
 	dirKeys := make([]string, 0, len(dirListings))
 	for k := range dirListings {
 		dirKeys = append(dirKeys, k)
@@ -477,13 +486,29 @@ func writeWorkerMetadata(ctx context.Context, store Store, tr *tree) (int, error
 		if err != nil {
 			return written, fmt.Errorf("marshal dir listing %q: %w", dirPrefix, err)
 		}
-		if err := putBytes(ctx, store, dirMetaKey(dirPrefix), data, "application/json"); err != nil {
+		key := dirMetaKey(dirPrefix)
+		if err := putBytes(ctx, store, key, data, "application/json"); err != nil {
 			return written, err
 		}
-		written++
+		written[key] = true
 	}
 
 	return written, nil
+}
+
+// staleDirMetaKeys lists the _meta/dirs/ keys this sync did not write.
+func staleDirMetaKeys(ctx context.Context, store Store, written map[string]bool) ([]string, error) {
+	objs, err := store.List(ctx, layout.DirMetaPrefix)
+	if err != nil {
+		return nil, err
+	}
+	var stale []string
+	for _, obj := range objs {
+		if !written[obj.Key] {
+			stale = append(stale, obj.Key)
+		}
+	}
+	return stale, nil
 }
 
 func buildWorkerMetadata(tr *tree) (symlinkManifest, map[string][]dirEntry) {
