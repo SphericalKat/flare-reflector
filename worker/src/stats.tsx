@@ -2,6 +2,7 @@
 // Results are cached at the edge for 5 minutes so public page views do not spam SQL queries.
 
 import type { FC } from "hono/jsx";
+import { ALPHA2_TO_NUMERIC, countryName } from "./countries.ts";
 import type { AppContext } from "./middleware.ts";
 
 const DATASET = "events.analyticsEngine.flare_reflector_traffic";
@@ -25,12 +26,20 @@ type SummaryRow = {
 };
 
 type TimelineRow = { bucket: string; requests: number; bytes: number };
-type RegionRow = { country: string; colo: string; requests: number; bytes: number };
+type CountryRow = { country: string; requests: number; bytes: number };
+type ColoRow = { colo: string; requests: number; bytes: number };
 type NetworkRow = { isp: string; asn: number; requests: number; bytes: number };
 type ClientRow = { userAgent: string; requests: number; bytes: number };
 type StatusRow = { status: number; requests: number; bytes: number };
 type SectionRow = { section: string; requests: number; bytes: number };
 type FileRow = { path: string; requests: number; bytes: number };
+
+type GeoCountryDatum = {
+  code: string;
+  name: string;
+  requests: number;
+  bytes: number;
+};
 
 export async function serveStats(c: AppContext): Promise<Response> {
   if (!c.env.ANALYTICS_SQL) {
@@ -59,7 +68,8 @@ export async function serveStats(c: AppContext): Promise<Response> {
   const [
     summaryRes,
     timelineRes,
-    regionsRes,
+    countriesRes,
+    colosRes,
     networksRes,
     clientsRes,
     statusesRes,
@@ -86,15 +96,26 @@ export async function serveStats(c: AppContext): Promise<Response> {
       GROUP BY bucket
       ORDER BY bucket ASC`,
     }),
-    sql.query<RegionRow>({
+    // Fetch all countries (client IP origin, aggregated across all POPs) for the world heat map + top table.
+    sql.query<CountryRow>({
       query: `SELECT
         blob1 AS country,
+        sum(sampleInterval) AS requests,
+        sum(${billedBytes} * sampleInterval) AS bytes
+      FROM ${DATASET}
+      WHERE ${where}
+      GROUP BY country
+      ORDER BY bytes DESC, requests DESC
+      LIMIT 250`,
+    }),
+    sql.query<ColoRow>({
+      query: `SELECT
         blob2 AS colo,
         sum(sampleInterval) AS requests,
         sum(${billedBytes} * sampleInterval) AS bytes
       FROM ${DATASET}
       WHERE ${where}
-      GROUP BY country, colo
+      GROUP BY colo
       ORDER BY bytes DESC, requests DESC
       LIMIT 15`,
     }),
@@ -165,6 +186,19 @@ export async function serveStats(c: AppContext): Promise<Response> {
     errors: 0,
   };
 
+  const geoMap: Record<string, GeoCountryDatum> = {};
+  for (const row of countriesRes.data) {
+    const code = (row.country || "").toUpperCase();
+    const numericId = ALPHA2_TO_NUMERIC[code];
+    if (!numericId) continue;
+    geoMap[numericId] = {
+      code,
+      name: countryName(code),
+      requests: Math.round(Number(row.requests) || 0),
+      bytes: Math.round(Number(row.bytes) || 0),
+    };
+  }
+
   const html = (
     <StatsPage
       host={new URL(c.req.url).host}
@@ -173,12 +207,18 @@ export async function serveStats(c: AppContext): Promise<Response> {
       generatedAt={new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC"}
       summary={summary}
       timeline={timelineRes.data}
-      regions={regionsRes.data}
+      countries={countriesRes.data.slice(0, 15)}
+      colos={colosRes.data}
       networks={networksRes.data}
       clients={clientsRes.data}
       statuses={statusesRes.data}
       sections={sectionsRes.data}
       files={filesRes.data}
+      geoJson={JSON.stringify({
+        totalBytes: Math.round(Number(summary.bytes) || 0),
+        totalRequests: Math.round(Number(summary.requests) || 0),
+        countries: geoMap,
+      }).replace(/</g, "\\u003c")}
     />
   ).toString();
 
@@ -201,12 +241,14 @@ const StatsPage: FC<{
   generatedAt: string;
   summary: SummaryRow;
   timeline: TimelineRow[];
-  regions: RegionRow[];
+  countries: CountryRow[];
+  colos: ColoRow[];
   networks: NetworkRow[];
   clients: ClientRow[];
   statuses: StatusRow[];
   sections: SectionRow[];
   files: FileRow[];
+  geoJson: string;
 }> = ({
   host,
   windowKey,
@@ -214,16 +256,19 @@ const StatsPage: FC<{
   generatedAt,
   summary,
   timeline,
-  regions,
+  countries,
+  colos,
   networks,
   clients,
   statuses,
   sections,
   files,
+  geoJson,
 }) => {
   const errorRate =
     summary.requests > 0 ? ((summary.errors / summary.requests) * 100).toFixed(2) : "0.00";
-  const maxRegionBytes = Math.max(...regions.map((r) => Number(r.bytes) || 0), 1);
+  const maxCountryBytes = Math.max(...countries.map((r) => Number(r.bytes) || 0), 1);
+  const maxColoBytes = Math.max(...colos.map((r) => Number(r.bytes) || 0), 1);
   const maxNetworkBytes = Math.max(...networks.map((n) => Number(n.bytes) || 0), 1);
   const maxClientReqs = Math.max(...clients.map((cl) => Number(cl.requests) || 0), 1);
   const maxStatusReqs = Math.max(...statuses.map((st) => Number(st.requests) || 0), 1);
@@ -298,34 +343,108 @@ const StatsPage: FC<{
             )}
           </section>
 
+          <section class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Traffic by Country</h2>
+                <p class="panel-sub">Client origin country (based on requester IP, independent of Cloudflare POP routing)</p>
+              </div>
+              <div class="map-controls" role="group" aria-label="Heat map metric">
+                <button type="button" class="toggle active" data-metric="bytes">
+                  Bandwidth
+                </button>
+                <button type="button" class="toggle" data-metric="requests">
+                  Requests
+                </button>
+              </div>
+            </div>
+            <div id="world-map" class="map-wrap">
+              <p class="muted map-loading">Loading world map...</p>
+            </div>
+            <div class="map-footer">
+              <div class="map-scale">
+                <span class="muted">Low</span>
+                <span class="scale-bar" id="map-scale-bar" />
+                <span class="muted" id="map-scale-max">High</span>
+              </div>
+              <span class="muted">Hover any country for details</span>
+            </div>
+          </section>
+
           <div class="grid">
             <section class="panel">
-              <h2>Top Countries &amp; Edge POPs</h2>
+              <h2>Top Countries (Client Origin)</h2>
               <table>
                 <thead>
                   <tr>
-                    <th>Country / POP</th>
+                    <th>Country</th>
                     <th class="num">Requests</th>
+                    <th class="num">Share</th>
                     <th class="num">Data</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {regions.map((r) => (
-                    <tr>
-                      <td>
-                        <div class="cell-label">
-                          <span>{r.country}</span> <code>{r.colo}</code>
-                        </div>
-                        <ShareBar value={r.bytes} max={maxRegionBytes} />
-                      </td>
-                      <td class="num">{formatNumber(r.requests)}</td>
-                      <td class="num">{formatBytes(r.bytes)}</td>
-                    </tr>
-                  ))}
+                  {countries.map((r) => {
+                    const pct =
+                      summary.bytes > 0
+                        ? `${((Number(r.bytes) / summary.bytes) * 100).toFixed(1)}%`
+                        : "0.0%";
+                    return (
+                      <tr>
+                        <td>
+                          <div class="cell-label">
+                            <span>{countryName(r.country)}</span>{" "}
+                            <code class="muted">{r.country}</code>
+                          </div>
+                          <ShareBar value={r.bytes} max={maxCountryBytes} />
+                        </td>
+                        <td class="num">{formatNumber(r.requests)}</td>
+                        <td class="num muted">{pct}</td>
+                        <td class="num">{formatBytes(r.bytes)}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </section>
 
+            <section class="panel">
+              <h2>Top Edge POPs (Cloudflare)</h2>
+              <table>
+                <thead>
+                  <tr>
+                    <th>POP</th>
+                    <th class="num">Requests</th>
+                    <th class="num">Share</th>
+                    <th class="num">Data</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {colos.map((r) => {
+                    const pct =
+                      summary.bytes > 0
+                        ? `${((Number(r.bytes) / summary.bytes) * 100).toFixed(1)}%`
+                        : "0.0%";
+                    return (
+                      <tr>
+                        <td>
+                          <div class="cell-label">
+                            <code>{r.colo}</code>
+                          </div>
+                          <ShareBar value={r.bytes} max={maxColoBytes} />
+                        </td>
+                        <td class="num">{formatNumber(r.requests)}</td>
+                        <td class="num muted">{pct}</td>
+                        <td class="num">{formatBytes(r.bytes)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </section>
+          </div>
+
+          <div class="grid">
             <section class="panel">
               <h2>Top Networks / ISPs</h2>
               <table>
@@ -353,9 +472,7 @@ const StatsPage: FC<{
                 </tbody>
               </table>
             </section>
-          </div>
 
-          <div class="grid">
             <section class="panel">
               <h2>Top Clients (User-Agents)</h2>
               <table>
@@ -382,7 +499,9 @@ const StatsPage: FC<{
                 </tbody>
               </table>
             </section>
+          </div>
 
+          <div class="grid">
             <section class="panel">
               <h2>HTTP Status Breakdown</h2>
               <table>
@@ -419,9 +538,7 @@ const StatsPage: FC<{
                 </tbody>
               </table>
             </section>
-          </div>
 
-          <div class="grid">
             <section class="panel">
               <h2>Top Mirror Sections</h2>
               <table>
@@ -448,40 +565,47 @@ const StatsPage: FC<{
                 </tbody>
               </table>
             </section>
-
-            <section class="panel">
-              <h2>Top Downloaded Files</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Path</th>
-                    <th class="num">Hits</th>
-                    <th class="num">Data</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {files.map((f) => (
-                    <tr>
-                      <td>
-                        <div class="cell-label truncate" title={f.path}>
-                          <code>{f.path}</code>
-                        </div>
-                        <ShareBar value={f.bytes} max={maxFileBytes} />
-                      </td>
-                      <td class="num">{formatNumber(f.requests)}</td>
-                      <td class="num">{formatBytes(f.bytes)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </section>
           </div>
+
+          <section class="panel">
+            <h2>Top Downloaded Files</h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>Path</th>
+                  <th class="num">Hits</th>
+                  <th class="num">Data</th>
+                </tr>
+              </thead>
+              <tbody>
+                {files.map((f) => (
+                  <tr>
+                    <td>
+                      <div class="cell-label" title={f.path}>
+                        <code>{f.path}</code>
+                      </div>
+                      <ShareBar value={f.bytes} max={maxFileBytes} />
+                    </td>
+                    <td class="num">{formatNumber(f.requests)}</td>
+                    <td class="num">{formatBytes(f.bytes)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
 
           <footer>
             Updated {generatedAt} &middot; Cached for 5 minutes &middot; Powered by Cloudflare
             Workers Analytics Engine
           </footer>
         </main>
+        <div id="map-tooltip" class="map-tooltip" hidden />
+        <script
+          id="geo-data"
+          type="application/json"
+          dangerouslySetInnerHTML={{ __html: geoJson }}
+        />
+        <script type="module" dangerouslySetInnerHTML={{ __html: WORLD_MAP_SCRIPT }} />
       </body>
     </html>
   );
@@ -635,6 +759,131 @@ function formatBucket(bucket: string, windowKey: WindowKey): string {
   return bucket.slice(5, 10) || bucket;
 }
 
+const WORLD_MAP_SCRIPT = `
+import { geoNaturalEarth1, geoPath } from "https://cdn.jsdelivr.net/npm/d3-geo@3/+esm";
+import { feature } from "https://cdn.jsdelivr.net/npm/topojson-client@3/+esm";
+
+const container = document.getElementById("world-map");
+const tooltip = document.getElementById("map-tooltip");
+const scaleBar = document.getElementById("map-scale-bar");
+const scaleMax = document.getElementById("map-scale-max");
+const geo = JSON.parse(document.getElementById("geo-data").textContent || "{}");
+const countries = geo.countries || {};
+
+let metric = "bytes";
+
+function fmtBytes(b) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let s = Number(b) || 0, u = 0;
+  while (s >= 1024 && u < units.length - 1) { s /= 1024; u++; }
+  return u === 0 ? Math.round(s) + " B" : s.toFixed(s >= 100 ? 1 : 2) + " " + units[u];
+}
+
+function fmtNum(n) {
+  return Math.round(Number(n) || 0).toLocaleString("en-US");
+}
+
+// Log-scaled color ramp so both high-volume countries (India, US) and smaller regions stand out.
+function heatColor(value, max, mode) {
+  if (!value || value <= 0) return "var(--map-empty)";
+  const t = Math.log1p(value) / Math.log1p(Math.max(max, 1));
+  const clamped = Math.max(0.08, Math.min(1, t));
+  if (mode === "requests") {
+    const pct = Math.round(20 + clamped * 80);
+    return "color-mix(in srgb, var(--green) " + pct + "%, var(--map-empty))";
+  }
+  const pct = Math.round(20 + clamped * 80);
+  return "color-mix(in srgb, var(--accent) " + pct + "%, var(--map-empty))";
+}
+
+try {
+  const res = await fetch("https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json");
+  const topo = await res.json();
+  const fc = feature(topo, topo.objects.countries);
+  // Drop Antarctica ("010") so inhabited continents fill the map cleanly.
+  fc.features = fc.features.filter((f) => f.id !== "010");
+
+  const width = 960;
+  const height = 430;
+  const projection = geoNaturalEarth1().fitExtent([[12, 12], [width - 12, height - 12]], fc);
+  const pathGen = geoPath(projection);
+
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+  svg.setAttribute("class", "world-svg");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "World traffic heat map");
+
+  const paths = [];
+  for (const f of fc.features) {
+    const p = document.createElementNS(svgNS, "path");
+    p.setAttribute("d", pathGen(f) || "");
+    p.setAttribute("class", "country-path");
+    const id = String(f.id || "").padStart(3, "0");
+    const name = f.properties?.name || "Unknown";
+
+    p.addEventListener("pointerenter", () => {
+      const d = countries[id];
+      if (d) {
+        const share = metric === "bytes"
+          ? (geo.totalBytes > 0 ? ((d.bytes / geo.totalBytes) * 100).toFixed(1) : "0.0")
+          : (geo.totalRequests > 0 ? ((d.requests / geo.totalRequests) * 100).toFixed(1) : "0.0");
+        tooltip.innerHTML =
+          "<strong>" + d.name + " (" + d.code + ")</strong>" +
+          "<div>" + fmtBytes(d.bytes) + " &middot; " + fmtNum(d.requests) + " reqs (" + share + "%)</div>";
+      } else {
+        tooltip.innerHTML = "<strong>" + name + "</strong><div class=muted>No traffic in window</div>";
+      }
+      tooltip.hidden = false;
+    });
+
+    p.addEventListener("pointermove", (ev) => {
+      const pad = 14;
+      const left = Math.min(window.innerWidth - tooltip.offsetWidth - pad, ev.clientX + pad);
+      const top = Math.max(pad, ev.clientY - tooltip.offsetHeight - pad);
+      tooltip.style.left = left + "px";
+      tooltip.style.top = top + "px";
+    });
+
+    p.addEventListener("pointerleave", () => {
+      tooltip.hidden = true;
+    });
+
+    svg.appendChild(p);
+    paths.push({ el: p, id });
+  }
+
+  container.replaceChildren(svg);
+
+  function repaint() {
+    const values = Object.values(countries).map((d) => Number(d[metric]) || 0);
+    const maxVal = Math.max(...values, 1);
+    for (const item of paths) {
+      const d = countries[item.id];
+      const val = d ? Number(d[metric]) || 0 : 0;
+      item.el.style.fill = heatColor(val, maxVal, metric);
+    }
+    scaleBar.className = metric === "requests" ? "scale-bar scale-green" : "scale-bar scale-accent";
+    scaleMax.textContent = metric === "bytes" ? fmtBytes(maxVal) : fmtNum(maxVal) + " reqs";
+  }
+
+  repaint();
+
+  for (const btn of document.querySelectorAll(".map-controls .toggle")) {
+    btn.addEventListener("click", () => {
+      metric = btn.dataset.metric || "bytes";
+      for (const b of document.querySelectorAll(".map-controls .toggle")) {
+        b.classList.toggle("active", b === btn);
+      }
+      repaint();
+    });
+  }
+} catch {
+  container.innerHTML = "<p class=muted>Could not load map geometry.</p>";
+}
+`;
+
 const CSS = `
 :root {
   color-scheme: light dark;
@@ -647,6 +896,8 @@ const CSS = `
   --green: #1a7f37;
   --amber: #9a6700;
   --red: #cf222e;
+  --map-empty: #e6ebf1;
+  --map-stroke: #ffffff;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -659,6 +910,8 @@ const CSS = `
     --green: #3fb950;
     --amber: #d29922;
     --red: #f85149;
+    --map-empty: #21262d;
+    --map-stroke: #0d1117;
   }
 }
 * { box-sizing: border-box; }
@@ -683,12 +936,14 @@ h1 { margin: 0; font-size: 1.5rem; }
 h2 { margin: 0 0 12px; font-size: 1rem; font-weight: 600; }
 .panel-head {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
 }
 .panel-head h2 { margin: 0; }
+.panel-sub { margin: 2px 0 0; font-size: 0.8rem; color: var(--muted); }
 .legend {
   display: flex;
   align-items: center;
@@ -708,8 +963,8 @@ h2 { margin: 0 0 12px; font-size: 1rem; font-weight: 600; }
 .subtitle { margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
-.windows { display: flex; gap: 6px; }
-.pill {
+.windows, .map-controls { display: flex; gap: 6px; }
+.pill, .toggle {
   padding: 6px 12px;
   border-radius: 6px;
   border: 1px solid var(--border);
@@ -717,8 +972,10 @@ a:hover { text-decoration: underline; }
   color: var(--text);
   font-size: 0.875rem;
   font-weight: 500;
+  cursor: pointer;
+  font-family: inherit;
 }
-.pill.active {
+.pill.active, .toggle.active {
   background: var(--accent);
   border-color: var(--accent);
   color: #ffffff;
@@ -744,10 +1001,67 @@ a:hover { text-decoration: underline; }
   grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
   gap: 16px;
 }
-.timeline-svg {
+.timeline-svg, .world-svg {
   width: 100%;
   height: auto;
   display: block;
+}
+.map-wrap {
+  min-height: 220px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.map-loading { margin: 48px 0; }
+.country-path {
+  stroke: var(--map-stroke);
+  stroke-width: 0.6;
+  transition: opacity 0.12s ease;
+  cursor: pointer;
+}
+.country-path:hover {
+  opacity: 0.8;
+  stroke: var(--text);
+  stroke-width: 1.1;
+}
+.map-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+  font-size: 0.8rem;
+}
+.map-scale {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.scale-bar {
+  display: inline-block;
+  width: 140px;
+  height: 8px;
+  border-radius: 4px;
+}
+.scale-accent {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 20%, var(--map-empty)), var(--accent));
+}
+.scale-green {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--green) 20%, var(--map-empty)), var(--green));
+}
+.map-tooltip {
+  position: fixed;
+  z-index: 1000;
+  pointer-events: none;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 0.82rem;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  white-space: nowrap;
 }
 .axis-text {
   fill: var(--muted);
