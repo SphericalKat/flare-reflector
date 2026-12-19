@@ -581,7 +581,7 @@ const StatsPage: FC<{
                 {files.map((f) => (
                   <tr>
                     <td>
-                      <div class="cell-label" title={f.path}>
+                      <div class="cell-label file-path" title={f.path}>
                         <code>{f.path}</code>
                       </div>
                       <ShareBar value={f.bytes} max={maxFileBytes} />
@@ -992,13 +992,13 @@ a:hover { text-decoration: underline; }
   border-radius: 8px;
   padding: 16px;
 }
-.panel { margin-bottom: 16px; }
+.panel { margin-bottom: 16px; min-width: 0; overflow-x: auto; }
 .label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .value { margin-top: 4px; font-size: 1.5rem; font-weight: 600; font-variant-numeric: tabular-nums; }
 .muted { color: var(--muted); font-size: 0.875rem; font-weight: 400; }
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
   gap: 16px;
 }
 .timeline-svg, .world-svg {
@@ -1108,6 +1108,17 @@ tr:last-child td { border-bottom: none; }
 .badge-red { background: color-mix(in srgb, var(--red) 18%, transparent); color: var(--red); }
 .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .truncate { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-path { overflow-wrap: anywhere; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }
 footer { margin-top: 12px; color: var(--muted); font-size: 0.8rem; text-align: center; }
+@media (max-width: 600px) {
+  body { padding: 16px 12px 36px; }
+  .cards { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .card, .panel { padding: 12px; }
+  .value { font-size: 1.2rem; }
+  .map-wrap { min-height: 150px; }
+  th, td { padding: 6px 4px; font-size: 0.8rem; }
+  code { font-size: 0.76rem; }
+  .truncate { max-width: 175px; }
+}
 `;
