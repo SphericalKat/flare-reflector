@@ -521,7 +521,7 @@ func buildWorkerMetadata(tr *tree) (symlinkManifest, map[string][]dirEntry) {
 	for rel, sym := range tr.symlinks {
 		parent := path.Dir(rel)
 		name := path.Base(rel)
-		resolvedRel := path.Clean(path.Join(parent, sym.Target))
+		resolvedRel := resolveLinks(tr, path.Join(parent, sym.Target))
 
 		_, targetIsDir := tr.dirs[resolvedRel]
 		targetFile, targetIsFile := tr.files[resolvedRel]
@@ -563,6 +563,35 @@ func buildWorkerMetadata(tr *tree) (symlinkManifest, map[string][]dirEntry) {
 	}
 
 	return sm, dirListings
+}
+
+// maxSymlinkHops matches Linux's limit on symlinks followed in one path lookup.
+const maxSymlinkHops = 40
+
+// resolveLinks follows symlinks in rel, in any path component, until it names a non-link
+// (or a link loop gives up). The Worker resolves only one hop, so it needs the final target.
+func resolveLinks(tr *tree, rel string) string {
+	rel = path.Clean(rel)
+	for range maxSymlinkHops {
+		link, rest, found := firstSymlinkComponent(tr, rel)
+		if !found {
+			return rel
+		}
+		rel = path.Clean(path.Join(path.Dir(link), tr.symlinks[link].Target, rest))
+	}
+	return rel
+}
+
+// firstSymlinkComponent returns the shortest prefix of rel that is a symlink, and the rest of rel.
+func firstSymlinkComponent(tr *tree, rel string) (link, rest string, found bool) {
+	parts := strings.Split(rel, "/")
+	for i := range parts {
+		prefix := strings.Join(parts[:i+1], "/")
+		if _, ok := tr.symlinks[prefix]; ok {
+			return prefix, strings.Join(parts[i+1:], "/"), true
+		}
+	}
+	return "", "", false
 }
 
 // --- Manifest & store helpers ---
