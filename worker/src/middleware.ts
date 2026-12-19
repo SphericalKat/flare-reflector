@@ -20,6 +20,12 @@ export const recordTraffic: MiddlewareHandler<AppEnv> = async (c, next) => {
   const colo = typeof cf?.colo === "string" ? cf.colo : "UNK";
   const asn = typeof cf?.asn === "number" ? cf.asn : 0;
   const asOrg = typeof cf?.asOrganization === "string" ? cf.asOrganization.slice(0, 128) : "";
+  const city = typeof cf?.city === "string" ? cf.city.slice(0, 64) : "";
+  // Round coordinates to 0.1 deg (~11 km) for privacy and compact city-level heat map aggregation.
+  const rawLat = Number(cf?.latitude);
+  const rawLon = Number(cf?.longitude);
+  const lat = Number.isFinite(rawLat) ? Math.round(rawLat * 10) / 10 : 0;
+  const lon = Number.isFinite(rawLon) ? Math.round(rawLon * 10) / 10 : 0;
 
   // HEAD and 304 Not Modified responses report Content-Length even though zero body bytes are sent.
   const bytesServed =
@@ -33,12 +39,12 @@ export const recordTraffic: MiddlewareHandler<AppEnv> = async (c, next) => {
   const userAgent = (c.req.header("User-Agent") ?? "").slice(0, 128);
 
   // Workers Analytics Engine stores positional columns:
-  //   blob1=country, blob2=colo, blob3=asOrg, blob4=method, blob5=section, blob6=path, blob7=userAgent
-  //   double1=status, double2=bytesServed, double3=asn
+  //   blob1=country, blob2=colo, blob3=asOrg, blob4=method, blob5=section, blob6=path, blob7=userAgent, blob8=city
+  //   double1=status, double2=bytesServed, double3=asn, double4=lat, double5=lon
   //   index1=country
   c.env.TRAFFIC.writeDataPoint({
-    blobs: [country, colo, asOrg, c.req.method, section, c.req.path, userAgent],
-    doubles: [c.res.status, bytesServed, asn],
+    blobs: [country, colo, asOrg, c.req.method, section, c.req.path, userAgent, city],
+    doubles: [c.res.status, bytesServed, asn, lat, lon],
     indexes: [country],
   });
 };

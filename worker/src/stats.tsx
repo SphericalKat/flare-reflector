@@ -2,7 +2,6 @@
 // Results are cached at the edge for 5 minutes so public page views do not spam SQL queries.
 
 import type { FC } from "hono/jsx";
-import { ALPHA2_TO_NUMERIC, countryName } from "./countries.ts";
 import type { AppContext } from "./middleware.ts";
 
 const DATASET = "events.analyticsEngine.flare_reflector_traffic";
@@ -26,6 +25,7 @@ type SummaryRow = {
 };
 
 type TimelineRow = { bucket: string; requests: number; bytes: number };
+type HeatPointRow = { lat: number; lon: number; city: string; country: string; requests: number; bytes: number };
 type CountryRow = { country: string; requests: number; bytes: number };
 type ColoRow = { colo: string; requests: number; bytes: number };
 type NetworkRow = { isp: string; asn: number; requests: number; bytes: number };
@@ -34,12 +34,7 @@ type StatusRow = { status: number; requests: number; bytes: number };
 type SectionRow = { section: string; requests: number; bytes: number };
 type FileRow = { path: string; requests: number; bytes: number };
 
-type GeoCountryDatum = {
-  code: string;
-  name: string;
-  requests: number;
-  bytes: number;
-};
+const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
 
 export async function serveStats(c: AppContext): Promise<Response> {
   if (!c.env.ANALYTICS_SQL) {
@@ -68,6 +63,7 @@ export async function serveStats(c: AppContext): Promise<Response> {
   const [
     summaryRes,
     timelineRes,
+    heatRes,
     countriesRes,
     colosRes,
     networksRes,
@@ -96,7 +92,21 @@ export async function serveStats(c: AppContext): Promise<Response> {
       GROUP BY bucket
       ORDER BY bucket ASC`,
     }),
-    // Fetch all countries (client IP origin, aggregated across all POPs) for the world heat map + top table.
+    // City-level lat/lon coordinates rounded to 0.1 deg (~11 km) for the OpenStreetMap heat map.
+    sql.query<HeatPointRow>({
+      query: `SELECT
+        double4 AS lat,
+        double5 AS lon,
+        blob8 AS city,
+        blob1 AS country,
+        sum(sampleInterval) AS requests,
+        sum(${billedBytes} * sampleInterval) AS bytes
+      FROM ${DATASET}
+      WHERE ${where} AND (double4 != 0.0 OR double5 != 0.0)
+      GROUP BY lat, lon, city, country
+      ORDER BY bytes DESC, requests DESC
+      LIMIT 500`,
+    }),
     sql.query<CountryRow>({
       query: `SELECT
         blob1 AS country,
@@ -106,7 +116,7 @@ export async function serveStats(c: AppContext): Promise<Response> {
       WHERE ${where}
       GROUP BY country
       ORDER BY bytes DESC, requests DESC
-      LIMIT 250`,
+      LIMIT 15`,
     }),
     sql.query<ColoRow>({
       query: `SELECT
@@ -186,18 +196,15 @@ export async function serveStats(c: AppContext): Promise<Response> {
     errors: 0,
   };
 
-  const geoMap: Record<string, GeoCountryDatum> = {};
-  for (const row of countriesRes.data) {
-    const code = (row.country || "").toUpperCase();
-    const numericId = ALPHA2_TO_NUMERIC[code];
-    if (!numericId) continue;
-    geoMap[numericId] = {
-      code,
-      name: countryName(code),
-      requests: Math.round(Number(row.requests) || 0),
-      bytes: Math.round(Number(row.bytes) || 0),
-    };
-  }
+  const heatPoints = heatRes.data.map((pt) => ({
+    lat: Number(pt.lat) || 0,
+    lon: Number(pt.lon) || 0,
+    city: pt.city || "",
+    country: pt.country || "XX",
+    countryName: countryName(pt.country || ""),
+    requests: Math.round(Number(pt.requests) || 0),
+    bytes: Math.round(Number(pt.bytes) || 0),
+  }));
 
   const html = (
     <StatsPage
@@ -207,18 +214,15 @@ export async function serveStats(c: AppContext): Promise<Response> {
       generatedAt={new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC"}
       summary={summary}
       timeline={timelineRes.data}
-      countries={countriesRes.data.slice(0, 15)}
+      countries={countriesRes.data}
       colos={colosRes.data}
       networks={networksRes.data}
       clients={clientsRes.data}
       statuses={statusesRes.data}
       sections={sectionsRes.data}
       files={filesRes.data}
-      geoJson={JSON.stringify({
-        totalBytes: Math.round(Number(summary.bytes) || 0),
-        totalRequests: Math.round(Number(summary.requests) || 0),
-        countries: geoMap,
-      }).replace(/</g, "\\u003c")}
+      heatPointCount={heatPoints.length}
+      heatJson={JSON.stringify(heatPoints).replace(/</g, "\\u003c")}
     />
   ).toString();
 
@@ -248,7 +252,8 @@ const StatsPage: FC<{
   statuses: StatusRow[];
   sections: SectionRow[];
   files: FileRow[];
-  geoJson: string;
+  heatPointCount: number;
+  heatJson: string;
 }> = ({
   host,
   windowKey,
@@ -263,7 +268,8 @@ const StatsPage: FC<{
   statuses,
   sections,
   files,
-  geoJson,
+  heatPointCount,
+  heatJson,
 }) => {
   const errorRate =
     summary.requests > 0 ? ((summary.errors / summary.requests) * 100).toFixed(2) : "0.00";
@@ -281,6 +287,10 @@ const StatsPage: FC<{
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>Mirror Stats - {host}</title>
+        <link
+          rel="stylesheet"
+          href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
+        />
         <style dangerouslySetInnerHTML={{ __html: CSS }} />
       </head>
       <body>
@@ -346,28 +356,38 @@ const StatsPage: FC<{
           <section class="panel">
             <div class="panel-head">
               <div>
-                <h2>Traffic by Country</h2>
-                <p class="panel-sub">Client origin country (based on requester IP, independent of Cloudflare POP routing)</p>
+                <h2>Traffic Heat Map</h2>
+                <p class="panel-sub">
+                  City-level client origin density ({formatNumber(heatPointCount)} locations, ~11 km grid)
+                </p>
               </div>
-              <div class="map-controls" role="group" aria-label="Heat map metric">
-                <button type="button" class="toggle active" data-metric="bytes">
-                  Bandwidth
-                </button>
-                <button type="button" class="toggle" data-metric="requests">
-                  Requests
-                </button>
+              <div class="map-toolbar">
+                <div class="map-controls" role="group" aria-label="Map region">
+                  <button type="button" class="toggle" data-view="world">
+                    World
+                  </button>
+                  <button type="button" class="toggle" data-view="india">
+                    India
+                  </button>
+                </div>
+                <div class="map-controls" role="group" aria-label="Heat map metric">
+                  <button type="button" class="toggle active" data-metric="bytes">
+                    Bandwidth
+                  </button>
+                  <button type="button" class="toggle" data-metric="requests">
+                    Requests
+                  </button>
+                </div>
               </div>
             </div>
-            <div id="world-map" class="map-wrap">
-              <p class="muted map-loading">Loading world map...</p>
-            </div>
+            <div id="heat-map" class="heat-map" />
             <div class="map-footer">
               <div class="map-scale">
                 <span class="muted">Low</span>
-                <span class="scale-bar" id="map-scale-bar" />
-                <span class="muted" id="map-scale-max">High</span>
+                <span class="scale-bar" />
+                <span class="muted">High</span>
               </div>
-              <span class="muted">Hover any country for details</span>
+              <span class="muted">Zoom in or hover hotspots for city totals</span>
             </div>
           </section>
 
@@ -599,13 +619,14 @@ const StatsPage: FC<{
             Workers Analytics Engine
           </footer>
         </main>
-        <div id="map-tooltip" class="map-tooltip" hidden />
         <script
-          id="geo-data"
+          id="heat-data"
           type="application/json"
-          dangerouslySetInnerHTML={{ __html: geoJson }}
+          dangerouslySetInnerHTML={{ __html: heatJson }}
         />
-        <script type="module" dangerouslySetInnerHTML={{ __html: WORLD_MAP_SCRIPT }} />
+        <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" />
+        <script src="https://cdn.jsdelivr.net/npm/leaflet.heat@0.2.0/dist/leaflet-heat.js" />
+        <script dangerouslySetInnerHTML={{ __html: HEAT_MAP_SCRIPT }} />
       </body>
     </html>
   );
@@ -729,6 +750,17 @@ const ShareBar: FC<{
   );
 };
 
+function countryName(code: string): string {
+  if (!code || code === "XX" || code === "T1") {
+    return code === "T1" ? "Tor" : "Unknown";
+  }
+  try {
+    return regionNames.of(code.toUpperCase()) ?? code;
+  } catch {
+    return code;
+  }
+}
+
 function formatNumber(value: number): string {
   return Math.round(Number(value) || 0).toLocaleString("en-US");
 }
@@ -759,129 +791,111 @@ function formatBucket(bucket: string, windowKey: WindowKey): string {
   return bucket.slice(5, 10) || bucket;
 }
 
-const WORLD_MAP_SCRIPT = `
-import { geoNaturalEarth1, geoPath } from "https://cdn.jsdelivr.net/npm/d3-geo@3/+esm";
-import { feature } from "https://cdn.jsdelivr.net/npm/topojson-client@3/+esm";
-
-const container = document.getElementById("world-map");
-const tooltip = document.getElementById("map-tooltip");
-const scaleBar = document.getElementById("map-scale-bar");
-const scaleMax = document.getElementById("map-scale-max");
-const geo = JSON.parse(document.getElementById("geo-data").textContent || "{}");
-const countries = geo.countries || {};
-
-let metric = "bytes";
-
-function fmtBytes(b) {
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let s = Number(b) || 0, u = 0;
-  while (s >= 1024 && u < units.length - 1) { s /= 1024; u++; }
-  return u === 0 ? Math.round(s) + " B" : s.toFixed(s >= 100 ? 1 : 2) + " " + units[u];
-}
-
-function fmtNum(n) {
-  return Math.round(Number(n) || 0).toLocaleString("en-US");
-}
-
-// Log-scaled color ramp so both high-volume countries (India, US) and smaller regions stand out.
-function heatColor(value, max, mode) {
-  if (!value || value <= 0) return "var(--map-empty)";
-  const t = Math.log1p(value) / Math.log1p(Math.max(max, 1));
-  const clamped = Math.max(0.08, Math.min(1, t));
-  if (mode === "requests") {
-    const pct = Math.round(20 + clamped * 80);
-    return "color-mix(in srgb, var(--green) " + pct + "%, var(--map-empty))";
-  }
-  const pct = Math.round(20 + clamped * 80);
-  return "color-mix(in srgb, var(--accent) " + pct + "%, var(--map-empty))";
-}
-
-try {
-  const res = await fetch("https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json");
-  const topo = await res.json();
-  const fc = feature(topo, topo.objects.countries);
-  // Drop Antarctica ("010") so inhabited continents fill the map cleanly.
-  fc.features = fc.features.filter((f) => f.id !== "010");
-
-  const width = 960;
-  const height = 430;
-  const projection = geoNaturalEarth1().fitExtent([[12, 12], [width - 12, height - 12]], fc);
-  const pathGen = geoPath(projection);
-
-  const svgNS = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(svgNS, "svg");
-  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
-  svg.setAttribute("class", "world-svg");
-  svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", "World traffic heat map");
-
-  const paths = [];
-  for (const f of fc.features) {
-    const p = document.createElementNS(svgNS, "path");
-    p.setAttribute("d", pathGen(f) || "");
-    p.setAttribute("class", "country-path");
-    const id = String(f.id || "").padStart(3, "0");
-    const name = f.properties?.name || "Unknown";
-
-    p.addEventListener("pointerenter", () => {
-      const d = countries[id];
-      if (d) {
-        const share = metric === "bytes"
-          ? (geo.totalBytes > 0 ? ((d.bytes / geo.totalBytes) * 100).toFixed(1) : "0.0")
-          : (geo.totalRequests > 0 ? ((d.requests / geo.totalRequests) * 100).toFixed(1) : "0.0");
-        tooltip.innerHTML =
-          "<strong>" + d.name + " (" + d.code + ")</strong>" +
-          "<div>" + fmtBytes(d.bytes) + " &middot; " + fmtNum(d.requests) + " reqs (" + share + "%)</div>";
-      } else {
-        tooltip.innerHTML = "<strong>" + name + "</strong><div class=muted>No traffic in window</div>";
-      }
-      tooltip.hidden = false;
-    });
-
-    p.addEventListener("pointermove", (ev) => {
-      const pad = 14;
-      const left = Math.min(window.innerWidth - tooltip.offsetWidth - pad, ev.clientX + pad);
-      const top = Math.max(pad, ev.clientY - tooltip.offsetHeight - pad);
-      tooltip.style.left = left + "px";
-      tooltip.style.top = top + "px";
-    });
-
-    p.addEventListener("pointerleave", () => {
-      tooltip.hidden = true;
-    });
-
-    svg.appendChild(p);
-    paths.push({ el: p, id });
+const HEAT_MAP_SCRIPT = `
+(function () {
+  const el = document.getElementById("heat-map");
+  if (!el || typeof L === "undefined") {
+    if (el) el.innerHTML = "<p class=muted style=padding:32px>Could not load OpenStreetMap tiles.</p>";
+    return;
   }
 
-  container.replaceChildren(svg);
+  const points = JSON.parse(document.getElementById("heat-data").textContent || "[]");
 
-  function repaint() {
-    const values = Object.values(countries).map((d) => Number(d[metric]) || 0);
-    const maxVal = Math.max(...values, 1);
-    for (const item of paths) {
-      const d = countries[item.id];
-      const val = d ? Number(d[metric]) || 0 : 0;
-      item.el.style.fill = heatColor(val, maxVal, metric);
+  function fmtBytes(b) {
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let s = Number(b) || 0, u = 0;
+    while (s >= 1024 && u < units.length - 1) { s /= 1024; u++; }
+    return u === 0 ? Math.round(s) + " B" : s.toFixed(s >= 100 ? 1 : 2) + " " + units[u];
+  }
+
+  function fmtNum(n) {
+    return Math.round(Number(n) || 0).toLocaleString("en-US");
+  }
+
+  const map = L.map(el, {
+    center: [22, 30],
+    zoom: 2,
+    minZoom: 2,
+    maxZoom: 11,
+    worldCopyJump: true,
+    scrollWheelZoom: false,
+  });
+
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  }).addTo(map);
+
+  let metric = "bytes";
+  let heatLayer = null;
+  const markerLayer = L.layerGroup().addTo(map);
+
+  function renderHeat() {
+    if (heatLayer) map.removeLayer(heatLayer);
+    markerLayer.clearLayers();
+
+    if (points.length === 0) return;
+
+    const maxVal = Math.max(...points.map((p) => Number(p[metric]) || 0), 1);
+    const heatData = points.map((p) => {
+      const v = Number(p[metric]) || 0;
+      const weight = v > 0 ? Math.max(0.15, Math.log1p(v) / Math.log1p(maxVal)) : 0.1;
+      return [p.lat, p.lon, weight];
+    });
+
+    heatLayer = L.heatLayer(heatData, {
+      radius: 24,
+      blur: 18,
+      maxZoom: 8,
+      minOpacity: 0.35,
+      gradient: {
+        0.2: "#1d4ed8",
+        0.45: "#06b6d4",
+        0.7: "#22c55e",
+        0.88: "#facc15",
+        1.0: "#ef4444",
+      },
+    }).addTo(map);
+
+    // Invisible hover targets on the top 80 hotspots so users can inspect city-level totals.
+    const sorted = [...points].sort((a, b) => (b[metric] || 0) - (a[metric] || 0)).slice(0, 80);
+    for (const p of sorted) {
+      const label = (p.city ? p.city + ", " : "") + p.countryName + " (" + p.country + ")";
+      L.circleMarker([p.lat, p.lon], {
+        radius: 8,
+        stroke: false,
+        fillOpacity: 0,
+      })
+        .bindTooltip(
+          "<strong>" + label + "</strong><br>" + fmtBytes(p.bytes) + " &middot; " + fmtNum(p.requests) + " reqs",
+          { direction: "top", opacity: 0.95 },
+        )
+        .addTo(markerLayer);
     }
-    scaleBar.className = metric === "requests" ? "scale-bar scale-green" : "scale-bar scale-accent";
-    scaleMax.textContent = metric === "bytes" ? fmtBytes(maxVal) : fmtNum(maxVal) + " reqs";
   }
 
-  repaint();
+  renderHeat();
 
-  for (const btn of document.querySelectorAll(".map-controls .toggle")) {
+  for (const btn of document.querySelectorAll("[data-metric]")) {
     btn.addEventListener("click", () => {
       metric = btn.dataset.metric || "bytes";
-      for (const b of document.querySelectorAll(".map-controls .toggle")) {
+      for (const b of document.querySelectorAll("[data-metric]")) {
         b.classList.toggle("active", b === btn);
       }
-      repaint();
+      renderHeat();
     });
   }
-} catch {
-  container.innerHTML = "<p class=muted>Could not load map geometry.</p>";
-}
+
+  for (const btn of document.querySelectorAll("[data-view]")) {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.view === "india") {
+        map.setView([21.5, 79.0], 5);
+      } else {
+        map.setView([22, 30], 2);
+      }
+    });
+  }
+})();
 `;
 
 const CSS = `
@@ -896,8 +910,6 @@ const CSS = `
   --green: #1a7f37;
   --amber: #9a6700;
   --red: #cf222e;
-  --map-empty: #e6ebf1;
-  --map-stroke: #ffffff;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -910,8 +922,6 @@ const CSS = `
     --green: #3fb950;
     --amber: #d29922;
     --red: #f85149;
-    --map-empty: #21262d;
-    --map-stroke: #0d1117;
   }
 }
 * { box-sizing: border-box; }
@@ -963,7 +973,8 @@ h2 { margin: 0 0 12px; font-size: 1rem; font-weight: 600; }
 .subtitle { margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
-.windows, .map-controls { display: flex; gap: 6px; }
+.windows, .map-controls, .map-toolbar { display: flex; flex-wrap: wrap; gap: 6px; }
+.map-toolbar { gap: 10px; }
 .pill, .toggle {
   padding: 6px 12px;
   border-radius: 6px;
@@ -1001,29 +1012,33 @@ a:hover { text-decoration: underline; }
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
   gap: 16px;
 }
-.timeline-svg, .world-svg {
+.timeline-svg {
   width: 100%;
   height: auto;
   display: block;
 }
-.map-wrap {
-  min-height: 220px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.heat-map {
+  width: 100%;
+  height: 440px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg);
 }
-.map-loading { margin: 48px 0; }
-.country-path {
-  stroke: var(--map-stroke);
-  stroke-width: 0.6;
-  transition: opacity 0.12s ease;
-  cursor: pointer;
+@media (prefers-color-scheme: dark) {
+  .heat-map .leaflet-tile-pane {
+    filter: invert(100%) hue-rotate(180deg) brightness(86%) contrast(92%) saturate(70%);
+  }
 }
-.country-path:hover {
-  opacity: 0.8;
-  stroke: var(--text);
-  stroke-width: 1.1;
+.leaflet-tooltip {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  font-family: inherit;
+  font-size: 0.8rem;
 }
+.leaflet-tooltip-top::before { border-top-color: var(--border); }
 .map-footer {
   display: flex;
   flex-wrap: wrap;
@@ -1043,25 +1058,7 @@ a:hover { text-decoration: underline; }
   width: 140px;
   height: 8px;
   border-radius: 4px;
-}
-.scale-accent {
-  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 20%, var(--map-empty)), var(--accent));
-}
-.scale-green {
-  background: linear-gradient(90deg, color-mix(in srgb, var(--green) 20%, var(--map-empty)), var(--green));
-}
-.map-tooltip {
-  position: fixed;
-  z-index: 1000;
-  pointer-events: none;
-  background: var(--bg);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px 10px;
-  font-size: 0.82rem;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
-  white-space: nowrap;
+  background: linear-gradient(90deg, #1d4ed8, #06b6d4, #22c55e, #facc15, #ef4444);
 }
 .axis-text {
   fill: var(--muted);
@@ -1116,7 +1113,7 @@ footer { margin-top: 12px; color: var(--muted); font-size: 0.8rem; text-align: c
   .cards { grid-template-columns: repeat(2, 1fr); gap: 8px; }
   .card, .panel { padding: 12px; }
   .value { font-size: 1.2rem; }
-  .map-wrap { min-height: 150px; }
+  .heat-map { height: 300px; }
   th, td { padding: 6px 4px; font-size: 0.8rem; }
   code { font-size: 0.76rem; }
   .truncate { max-width: 175px; }
