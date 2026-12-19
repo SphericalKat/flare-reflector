@@ -23,3 +23,6 @@ bin/
 .DS_Store
 .agents/
 .claude/
+
+# tear saved failures
+.tear-failures/

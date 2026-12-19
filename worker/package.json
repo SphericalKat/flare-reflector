@@ -8,9 +8,11 @@
     "deploy": "cf deploy",
     "deploy:prod": "cf deploy --mode production",
     "types": "cf workers types",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:tear": "tear test ../e2e/mirror.tear.ts --runs 100"
   },
   "devDependencies": {
+    "@anomaly/tear": "^0.4.0",
     "@cloudflare/vite-plugin": "^2.0.0",
     "cf": "^1.0.0-rc.1",
     "typescript": "^5.9.3",
