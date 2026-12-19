@@ -22,12 +22,14 @@ export async function serveMirrorFile(c: AppContext): Promise<Response> {
   if (immutable && !isHead && !hasRange) {
     const cached = await caches.default.match(cacheKey);
     if (cached) {
-      // Because cacheKey strips request headers, check If-None-Match against the cached ETag manually.
-      const ifNoneMatch = c.req.header("If-None-Match");
-      if (ifNoneMatch && cached.headers.get("ETag") === ifNoneMatch) {
-        return new Response(null, { status: 304, headers: cached.headers });
-      }
-      return cached;
+      // cacheKey strips request headers, so evaluate preconditions against the cached validators here.
+      const lastModified = Date.parse(cached.headers.get("Last-Modified") ?? "");
+      const status = preconditionStatus(c.req.raw.headers, cached.headers.get("ETag"), lastModified);
+      if (status === null) return cached;
+      await cached.body?.cancel();
+      return status === 304
+        ? new Response(null, { status: 304, headers: cached.headers })
+        : c.text("Precondition Failed\n", 412);
     }
   }
 
