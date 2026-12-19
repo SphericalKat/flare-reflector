@@ -2,10 +2,13 @@
 // Results are cached at the edge for 5 minutes so public page views do not spam SQL queries.
 
 import type { FC } from "hono/jsx";
+import layout from "../../contract/r2-layout.json";
 import type { AppContext } from "./middleware.ts";
 
 const DATASET = "events.analyticsEngine.flare_reflector_traffic";
 const STATS_CACHE_TTL_SECONDS = 300;
+const INDIAN_POPS_SQL =
+  "'BOM','DEL','MAA','BLR','HYD','CCU','NAG','COK','AMD','PNQ','PAT','IXC','BBI','JAI','LKO','KNU','VNS'";
 
 type WindowKey = "24h" | "7d" | "30d" | "90d";
 
@@ -28,11 +31,19 @@ type TimelineRow = { bucket: string; requests: number; bytes: number };
 type HeatPointRow = { lat: number; lon: number; city: string; country: string; requests: number; bytes: number };
 type CountryRow = { country: string; requests: number; bytes: number };
 type ColoRow = { colo: string; requests: number; bytes: number };
+type CityRow = { city: string; country: string; requests: number; bytes: number };
+type ProtocolRow = { protocol: string; ipVersion: string; requests: number; bytes: number };
+type IndiaRoutingRow = { totalReqs: number; localReqs: number };
 type NetworkRow = { isp: string; asn: number; requests: number; bytes: number };
 type ClientRow = { userAgent: string; requests: number; bytes: number };
 type StatusRow = { status: number; requests: number; bytes: number };
 type SectionRow = { section: string; requests: number; bytes: number };
 type FileRow = { path: string; requests: number; bytes: number };
+
+type SyncHealth = {
+  lastSyncSec: number | null;
+  lastUpdateSec: number | null;
+};
 
 const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
 
@@ -60,18 +71,17 @@ export async function serveStats(c: AppContext): Promise<Response> {
   const billedBytes = "if(double1 = 304, 0.0, double2)";
   const sql = c.env.ANALYTICS_SQL;
 
+  // Run Analytics SQL queries in two batches of 6 to stay within concurrent query limits.
   const [
+    syncHealth,
     summaryRes,
     timelineRes,
     heatRes,
     countriesRes,
     colosRes,
-    networksRes,
-    clientsRes,
-    statusesRes,
-    sectionsRes,
-    filesRes,
+    indiaRoutingRes,
   ] = await Promise.all([
+    readSyncHealth(c.env.MIRROR_BUCKET),
     sql.query<SummaryRow>({
       query: `SELECT
         sum(sampleInterval) AS requests,
@@ -129,64 +139,99 @@ export async function serveStats(c: AppContext): Promise<Response> {
       ORDER BY bytes DESC, requests DESC
       LIMIT 15`,
     }),
-    sql.query<NetworkRow>({
+    sql.query<IndiaRoutingRow>({
       query: `SELECT
-        blob3 AS isp,
-        double3 AS asn,
-        sum(sampleInterval) AS requests,
-        sum(${billedBytes} * sampleInterval) AS bytes
+        sum(sampleInterval) AS totalReqs,
+        sum(if(blob2 IN (${INDIAN_POPS_SQL}), sampleInterval, 0)) AS localReqs
       FROM ${DATASET}
-      WHERE ${where}
-      GROUP BY isp, asn
-      ORDER BY bytes DESC, requests DESC
-      LIMIT 15`,
-    }),
-    sql.query<ClientRow>({
-      query: `SELECT
-        blob7 AS userAgent,
-        sum(sampleInterval) AS requests,
-        sum(${billedBytes} * sampleInterval) AS bytes
-      FROM ${DATASET}
-      WHERE ${where}
-      GROUP BY userAgent
-      ORDER BY requests DESC, bytes DESC
-      LIMIT 15`,
-    }),
-    sql.query<StatusRow>({
-      query: `SELECT
-        double1 AS status,
-        sum(sampleInterval) AS requests,
-        sum(${billedBytes} * sampleInterval) AS bytes
-      FROM ${DATASET}
-      WHERE ${where}
-      GROUP BY status
-      ORDER BY requests DESC
-      LIMIT 10`,
-    }),
-    sql.query<SectionRow>({
-      query: `SELECT
-        blob5 AS section,
-        sum(sampleInterval) AS requests,
-        sum(${billedBytes} * sampleInterval) AS bytes
-      FROM ${DATASET}
-      WHERE ${where}
-      GROUP BY section
-      ORDER BY bytes DESC, requests DESC
-      LIMIT 15`,
-    }),
-    // Use unmultiplied count()/sum(double2) per file so ABR burst sampling does not inflate single-file totals.
-    sql.query<FileRow>({
-      query: `SELECT
-        blob6 AS path,
-        count() AS requests,
-        sum(double2) AS bytes
-      FROM ${DATASET}
-      WHERE ${where} AND double1 = 200 AND double2 > 0
-      GROUP BY path
-      ORDER BY bytes DESC, requests DESC
-      LIMIT 15`,
+      WHERE ${where} AND blob1 = 'IN'`,
     }),
   ]);
+
+  const [citiesRes, protocolsRes, networksRes, clientsRes, statusesRes, sectionsRes, filesRes] =
+    await Promise.all([
+      sql.query<CityRow>({
+        query: `SELECT
+          blob8 AS city,
+          blob1 AS country,
+          sum(sampleInterval) AS requests,
+          sum(${billedBytes} * sampleInterval) AS bytes
+        FROM ${DATASET}
+        WHERE ${where} AND blob8 != ''
+        GROUP BY city, country
+        ORDER BY bytes DESC, requests DESC
+        LIMIT 15`,
+      }),
+      sql.query<ProtocolRow>({
+        query: `SELECT
+          blob9 AS protocol,
+          blob10 AS ipVersion,
+          sum(sampleInterval) AS requests,
+          sum(${billedBytes} * sampleInterval) AS bytes
+        FROM ${DATASET}
+        WHERE ${where} AND (blob9 != '' OR blob10 != '')
+        GROUP BY protocol, ipVersion
+        ORDER BY requests DESC
+        LIMIT 10`,
+      }),
+      sql.query<NetworkRow>({
+        query: `SELECT
+          blob3 AS isp,
+          double3 AS asn,
+          sum(sampleInterval) AS requests,
+          sum(${billedBytes} * sampleInterval) AS bytes
+        FROM ${DATASET}
+        WHERE ${where}
+        GROUP BY isp, asn
+        ORDER BY bytes DESC, requests DESC
+        LIMIT 15`,
+      }),
+      sql.query<ClientRow>({
+        query: `SELECT
+          blob7 AS userAgent,
+          sum(sampleInterval) AS requests,
+          sum(${billedBytes} * sampleInterval) AS bytes
+        FROM ${DATASET}
+        WHERE ${where}
+        GROUP BY userAgent
+        ORDER BY requests DESC, bytes DESC
+        LIMIT 15`,
+      }),
+      sql.query<StatusRow>({
+        query: `SELECT
+          double1 AS status,
+          sum(sampleInterval) AS requests,
+          sum(${billedBytes} * sampleInterval) AS bytes
+        FROM ${DATASET}
+        WHERE ${where}
+        GROUP BY status
+        ORDER BY requests DESC
+        LIMIT 10`,
+      }),
+      sql.query<SectionRow>({
+        query: `SELECT
+          blob5 AS section,
+          sum(sampleInterval) AS requests,
+          sum(${billedBytes} * sampleInterval) AS bytes
+        FROM ${DATASET}
+        WHERE ${where}
+        GROUP BY section
+        ORDER BY bytes DESC, requests DESC
+        LIMIT 15`,
+      }),
+      // Use unmultiplied count()/sum(double2) per file so ABR burst sampling does not inflate single-file totals.
+      sql.query<FileRow>({
+        query: `SELECT
+          blob6 AS path,
+          count() AS requests,
+          sum(double2) AS bytes
+        FROM ${DATASET}
+        WHERE ${where} AND double1 = 200 AND double2 > 0
+        GROUP BY path
+        ORDER BY bytes DESC, requests DESC
+        LIMIT 15`,
+      }),
+    ]);
 
   const summary: SummaryRow = summaryRes.data[0] ?? {
     requests: 0,
@@ -206,16 +251,25 @@ export async function serveStats(c: AppContext): Promise<Response> {
     bytes: Math.round(Number(pt.bytes) || 0),
   }));
 
+  const indiaRouting: IndiaRoutingRow = indiaRoutingRes.data[0] ?? {
+    totalReqs: 0,
+    localReqs: 0,
+  };
+
   const html = (
     <StatsPage
       host={new URL(c.req.url).host}
       windowKey={windowKey}
       windowLabel={win.label}
       generatedAt={new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC"}
+      syncHealth={syncHealth}
       summary={summary}
       timeline={timelineRes.data}
       countries={countriesRes.data}
       colos={colosRes.data}
+      indiaRouting={indiaRouting}
+      cities={citiesRes.data}
+      protocols={protocolsRes.data}
       networks={networksRes.data}
       clients={clientsRes.data}
       statuses={statusesRes.data}
@@ -243,10 +297,14 @@ const StatsPage: FC<{
   windowKey: WindowKey;
   windowLabel: string;
   generatedAt: string;
+  syncHealth: SyncHealth;
   summary: SummaryRow;
   timeline: TimelineRow[];
   countries: CountryRow[];
   colos: ColoRow[];
+  indiaRouting: IndiaRoutingRow;
+  cities: CityRow[];
+  protocols: ProtocolRow[];
   networks: NetworkRow[];
   clients: ClientRow[];
   statuses: StatusRow[];
@@ -259,10 +317,14 @@ const StatsPage: FC<{
   windowKey,
   windowLabel,
   generatedAt,
+  syncHealth,
   summary,
   timeline,
   countries,
   colos,
+  indiaRouting,
+  cities,
+  protocols,
   networks,
   clients,
   statuses,
@@ -273,8 +335,19 @@ const StatsPage: FC<{
 }) => {
   const errorRate =
     summary.requests > 0 ? ((summary.errors / summary.requests) * 100).toFixed(2) : "0.00";
+  const nowSec = Math.floor(Date.now() / 1000);
+  const syncAgeSec = syncHealth.lastSyncSec ? Math.max(0, nowSec - syncHealth.lastSyncSec) : null;
+  const updateAgeSec = syncHealth.lastUpdateSec ? Math.max(0, nowSec - syncHealth.lastUpdateSec) : null;
+  const syncTone = syncAgeSec === null ? "amber" : syncAgeSec <= 4 * 3600 ? "green" : "amber";
+  const indiaLocalPct =
+    indiaRouting.totalReqs > 0
+      ? ((indiaRouting.localReqs / indiaRouting.totalReqs) * 100).toFixed(1)
+      : null;
   const maxCountryBytes = Math.max(...countries.map((r) => Number(r.bytes) || 0), 1);
   const maxColoBytes = Math.max(...colos.map((r) => Number(r.bytes) || 0), 1);
+  const maxCityBytes = Math.max(...cities.map((r) => Number(r.bytes) || 0), 1);
+  const totalProtoReqs = protocols.reduce((acc, p) => acc + (Number(p.requests) || 0), 0);
+  const maxProtoReqs = Math.max(...protocols.map((p) => Number(p.requests) || 0), 1);
   const maxNetworkBytes = Math.max(...networks.map((n) => Number(n.bytes) || 0), 1);
   const maxClientReqs = Math.max(...clients.map((cl) => Number(cl.requests) || 0), 1);
   const maxStatusReqs = Math.max(...statuses.map((st) => Number(st.requests) || 0), 1);
@@ -301,6 +374,16 @@ const StatsPage: FC<{
               <p class="subtitle">
                 Mirror traffic statistics ({windowLabel}) &middot;{" "}
                 <a href="/archlinux/">Browse /archlinux/</a>
+                {syncAgeSec !== null && (
+                  <>
+                    {" "}
+                    &middot;{" "}
+                    <span class={`sync-pill sync-${syncTone}`}>
+                      Last sync {formatAge(syncAgeSec)} ago
+                      {updateAgeSec !== null ? ` (upstream ${formatAge(updateAgeSec)} ago)` : ""}
+                    </span>
+                  </>
+                )}
               </p>
             </div>
             <nav class="windows" aria-label="Time window">
@@ -430,6 +513,12 @@ const StatsPage: FC<{
 
             <section class="panel">
               <h2>Top Edge POPs (Cloudflare)</h2>
+              {indiaLocalPct !== null && (
+                <p class="panel-sub panel-sub-gap">
+                  Indian traffic hitting local IN POPs: <strong>{indiaLocalPct}%</strong> (
+                  {(100 - Number(indiaLocalPct)).toFixed(1)}% routed overseas by ISP peering)
+                </p>
+              )}
               <table>
                 <thead>
                   <tr>
@@ -461,6 +550,92 @@ const StatsPage: FC<{
                   })}
                 </tbody>
               </table>
+            </section>
+          </div>
+
+          <div class="grid">
+            <section class="panel">
+              <h2>Top Cities</h2>
+              {cities.length === 0 ? (
+                <p class="muted">Collecting city-level data from incoming requests...</p>
+              ) : (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>City</th>
+                      <th class="num">Requests</th>
+                      <th class="num">Data</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {cities.map((ct) => (
+                      <tr>
+                        <td>
+                          <div class="cell-label truncate" title={`${ct.city}, ${countryName(ct.country)}`}>
+                            <span>{ct.city}</span>{" "}
+                            <code class="muted">{ct.country}</code>
+                          </div>
+                          <ShareBar value={ct.bytes} max={maxCityBytes} />
+                        </td>
+                        <td class="num">{formatNumber(ct.requests)}</td>
+                        <td class="num">{formatBytes(ct.bytes)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
+
+            <section class="panel">
+              <h2>Protocol &amp; IP Version</h2>
+              {protocols.length === 0 ? (
+                <p class="muted">Collecting protocol &amp; IPv6 data from incoming requests...</p>
+              ) : (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Protocol / IP</th>
+                      <th class="num">Requests</th>
+                      <th class="num">Share</th>
+                      <th class="num">Data</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {protocols.map((p) => {
+                      const pct =
+                        totalProtoReqs > 0
+                          ? `${((Number(p.requests) / totalProtoReqs) * 100).toFixed(1)}%`
+                          : "0.0%";
+                      return (
+                        <tr>
+                          <td>
+                            <div class="cell-label">
+                              <code>{p.protocol || "Unknown"}</code>{" "}
+                              {p.ipVersion && (
+                                <span
+                                  class={
+                                    p.ipVersion === "IPv6" ? "badge badge-green" : "badge badge-accent"
+                                  }
+                                >
+                                  {p.ipVersion}
+                                </span>
+                              )}
+                            </div>
+                            <ShareBar
+                              value={p.requests}
+                              max={maxProtoReqs}
+                              tone={p.ipVersion === "IPv6" ? "green" : "accent"}
+                            />
+                          </td>
+                          <td class="num">{formatNumber(p.requests)}</td>
+                          <td class="num muted">{pct}</td>
+                          <td class="num">{formatBytes(p.bytes)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
             </section>
           </div>
 
@@ -750,6 +925,31 @@ const ShareBar: FC<{
   );
 };
 
+async function readSyncHealth(bucket: R2Bucket): Promise<SyncHealth> {
+  const [syncObj, updateObj] = await Promise.all([
+    bucket.get(`${layout.mirrorPrefix}lastsync`),
+    bucket.get(`${layout.mirrorPrefix}lastupdate`),
+  ]);
+  const parseTs = async (obj: R2ObjectBody | null): Promise<number | null> => {
+    if (!obj) return null;
+    const n = Number((await obj.text()).trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const [lastSyncSec, lastUpdateSec] = await Promise.all([parseTs(syncObj), parseTs(updateObj)]);
+  return { lastSyncSec, lastUpdateSec };
+}
+
+function formatAge(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ${hours % 24}h`;
+}
+
 function countryName(code: string): string {
   if (!code || code === "XX" || code === "T1") {
     return code === "T1" ? "Tor" : "Unknown";
@@ -954,6 +1154,16 @@ h2 { margin: 0 0 12px; font-size: 1rem; font-weight: 600; }
 }
 .panel-head h2 { margin: 0; }
 .panel-sub { margin: 2px 0 0; font-size: 0.8rem; color: var(--muted); }
+.panel-sub-gap { margin: -6px 0 10px; }
+.sync-pill {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+.sync-green { background: color-mix(in srgb, var(--green) 16%, transparent); color: var(--green); }
+.sync-amber { background: color-mix(in srgb, var(--amber) 16%, transparent); color: var(--amber); }
 .legend {
   display: flex;
   align-items: center;
@@ -1100,6 +1310,7 @@ tr:last-child td { border-bottom: none; }
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+.badge-accent { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
 .badge-green { background: color-mix(in srgb, var(--green) 18%, transparent); color: var(--green); }
 .badge-amber { background: color-mix(in srgb, var(--amber) 18%, transparent); color: var(--amber); }
 .badge-red { background: color-mix(in srgb, var(--red) 18%, transparent); color: var(--red); }

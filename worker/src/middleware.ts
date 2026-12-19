@@ -21,6 +21,9 @@ export const recordTraffic: MiddlewareHandler<AppEnv> = async (c, next) => {
   const asn = typeof cf?.asn === "number" ? cf.asn : 0;
   const asOrg = typeof cf?.asOrganization === "string" ? cf.asOrganization.slice(0, 128) : "";
   const city = typeof cf?.city === "string" ? cf.city.slice(0, 64) : "";
+  const httpProtocol = typeof cf?.httpProtocol === "string" ? cf.httpProtocol : "";
+  const clientIp = c.req.header("CF-Connecting-IP") ?? "";
+  const ipVersion = clientIp.includes(":") ? "IPv6" : clientIp ? "IPv4" : "";
   // Round coordinates to 0.1 deg (~11 km) for privacy and compact city-level heat map aggregation.
   const rawLat = Number(cf?.latitude);
   const rawLon = Number(cf?.longitude);
@@ -39,11 +42,12 @@ export const recordTraffic: MiddlewareHandler<AppEnv> = async (c, next) => {
   const userAgent = (c.req.header("User-Agent") ?? "").slice(0, 128);
 
   // Workers Analytics Engine stores positional columns:
-  //   blob1=country, blob2=colo, blob3=asOrg, blob4=method, blob5=section, blob6=path, blob7=userAgent, blob8=city
+  //   blob1=country, blob2=colo, blob3=asOrg, blob4=method, blob5=section, blob6=path,
+  //   blob7=userAgent, blob8=city, blob9=httpProtocol, blob10=ipVersion
   //   double1=status, double2=bytesServed, double3=asn, double4=lat, double5=lon
   //   index1=country
   c.env.TRAFFIC.writeDataPoint({
-    blobs: [country, colo, asOrg, c.req.method, section, c.req.path, userAgent, city],
+    blobs: [country, colo, asOrg, c.req.method, section, c.req.path, userAgent, city, httpProtocol, ipVersion],
     doubles: [c.res.status, bytesServed, asn, lat, lon],
     indexes: [country],
   });
